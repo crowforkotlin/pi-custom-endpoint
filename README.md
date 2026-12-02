@@ -7,10 +7,8 @@ A better way to add custom providers for Pi and Oh My Pi (OMP).
 ## Features
 
 - Add, edit, or delete custom providers from an interactive wizard
-- Supports:
-  - OpenAI-compatible endpoints
-  - Anthropic-compatible endpoints
-  - Ollama-compatible endpoints
+- Choose the API protocol and Base URL at provider or model level. Model overrides can be removed to inherit the provider settings.
+- Supports OpenAI Chat Completions, OpenAI Responses, Anthropic Messages, and Ollama-compatible endpoints, with additional protocol choices in OMP.
 - Uses the running host's agent directory automatically
   - Pi: `models.json`
   - OMP: `models.yml` / `models.yaml`
@@ -18,12 +16,12 @@ A better way to add custom providers for Pi and Oh My Pi (OMP).
   - API key (stored verbatim in the active models config)
   - none (writes a placeholder so the provider still loads)
   - existing `$ENV` and `!command` keys are still resolved when re-probing
-- Auto-probe `/models` for OpenAI-compatible endpoints
+- Auto-probe `/models` for OpenAI Chat Completions and Responses endpoints (including Ollama's OpenAI-compatible endpoint)
 - Multi-select model picker for probed models
 - Unique provider names — the wizard refuses to overwrite an existing provider
 - Image input enabled by default (`input: ["text", "image"]`) so vision-capable
   models receive images instead of having them silently dropped
-- Reasoning enabled by default at the `xhigh` ceiling for newly added models (selectable up to `max`)
+- In OMP, inherit thinking defaults or set the mode, allowed levels, and default level per model
 - Safe delete flow for whole providers or individual models
 
 ## Install
@@ -125,33 +123,28 @@ The wizard can:
 
 Guides you through:
 
-- provider style (OpenAI / Anthropic / Ollama)
-- endpoint
+- API protocol (or the Ollama preset)
+- provider Base URL
 - provider name (must be unique)
 - API key method (API key or none)
-- model discovery (auto-probe `/models`) or manual model entry
+- model discovery (auto-probe `/models` for OpenAI-compatible lists) or manual model entry
 
-Newly added models default to `input: ["text", "image"]` and `reasoning: true`
-at the `xhigh` ceiling (selectable up to `max`). Tune any of this later via Edit provider.
+Newly added models default to `input: ["text", "image"]`. In OMP, the wizard leaves `reasoning` and `thinking` unset instead of assigning `xhigh`. In Pi, the existing `xhigh` default is unchanged.
 
 ### Edit a provider
 
 Pick a provider, then choose:
 
+- API protocol and Base URL — edit the provider defaults without changing model overrides
 - Re-probe for new models — query `/models` again and add ones not yet configured
-- Set context window (all models) — apply one `contextWindow` to every model
-- Edit per model — pick a model and edit a single field:
-  - Reasoning ceiling (`off` → `max`)
-  - Vision (text+image vs text-only)
-  - Context window
-  - Max output tokens
-  - Headers / endpoint override (per-model `baseUrl` and JSON `headers`)
-  - Delete this model
+- Set context window (all models) — change only `contextWindow` for each model
+- Edit per model:
+  - API protocol — choose a protocol or **Inherit provider API**
+  - Base URL — enter a model-specific URL, leave blank to keep it, or enter `-` to inherit the provider URL
+  - Reasoning — in OMP, inherit the defaults, disable or enable reasoning, or configure thinking explicitly; in Pi, set the reasoning ceiling (`off` → `max`)
+  - Vision, context window, max output tokens, HTTP headers, or delete the model
 - Add models manually
 - Rename provider — change the provider name (key) in the active models config
-
-Per-model edits change one field in place, so untouched fields (cost, headers,
-overrides) are preserved.
 
 ### Delete a provider
 
@@ -159,24 +152,15 @@ Lists configured providers and removes the selected one after confirmation.
 
 ## How reasoning maps to Pi and OMP
 
-Pi and Oh My Pi (OMP) support canonical thinking levels from `off` through `max`
-(`off, minimal, low, medium, high, xhigh, max`). New providers and added models
-continue to default to `xhigh`, with `max` selectable as the maximum ceiling.
+In OMP, go to **Edit per model → Reasoning → Configure thinking** to choose:
 
-When a model has `reasoning: true`, legacy `thinkingLevelMap` behavior remains for
-backwards compatibility: `minimal` through `high` are available by default, while
-`xhigh` or `max` ceilings and lower-level caps map explicitly.
+1. The request mode: `effort`, `budget`, `google-level`, `anthropic-adaptive`, or `anthropic-budget-effort`.
+2. The allowed levels, from `minimal` to `max`. Use Space to toggle individual levels and Enter to confirm.
+3. The model's default: one of the allowed levels, or **Use OMP's default level**.
 
-### Native OMP `max` vs. provider wire aliases
+The wizard uses the saved configuration first, then the model's current OMP registry entry to preselect options. It does not probe whether a backend accepts a level. **Inherit OMP defaults** removes the model's `reasoning`, `thinking`, and legacy `thinkingLevelMap` fields. **Enable reasoning with OMP defaults** leaves the level list to OMP, and **Disable reasoning** sets `reasoning: false`.
 
-- **Native `max` capability:** OMP represents native reasoning levels using
-  `thinking: { mode: "effort" | "anthropic-adaptive", efforts: [...], defaultLevel: ... }`. Selecting the `max` ceiling includes
-  `max` in `thinking.efforts` (`[minimal, low, medium, high, xhigh, max]`) with `thinking.defaultLevel` set to the selected ceiling, unlocking
-  native `max` in OMP while maintaining `thinkingLevelMap` for Pi and backwards compatibility.
-- **Provider wire alias (`{xhigh: "max"}`):** Existing configs may map `xhigh` to
-  `"max"` in `thinkingLevelMap` (e.g. `{ xhigh: "max" }`). This is a provider wire-value
-  override for the `xhigh` level, **not** native OMP `max`. A model with `{xhigh: "max"}`
-  still operates with an `xhigh` ceiling unless native `max` is selected.
+The existing ceiling and provider alias editor is still available in OMP and remains the Pi editor. An alias such as `xhigh → max` changes what is sent for `xhigh`; it does not add the `max` level to OMP. To make `max` selectable in OMP, add `max` to the allowed levels.
 
 ## Configuration
 

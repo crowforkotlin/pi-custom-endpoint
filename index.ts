@@ -6,20 +6,19 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
 
-type ProviderApi = "openai-completions" | "anthropic-messages";
-type ProviderStyle = "openai" | "anthropic" | "ollama";
+const PI_APIS = ["openai-completions", "openai-responses", "anthropic-messages"] as const;
+const OMP_APIS = [
+	...PI_APIS,
+	"openai-codex-responses", "azure-openai-responses", "bedrock-converse-stream",
+	"google-generative-ai", "google-vertex", "openrouter-decisions", "typesafe",
+] as const;
+type ProviderStyle = "openai" | "anthropic" | "ollama" | "other";
 type ApiKeyMode = "env" | "literal" | "shell" | "none";
-// pi / omp reasoning ceilings. "off" means no reasoning; the rest are the levels a
-// model is allowed to use. Native max requires thinking.efforts containing max.
-type ReasoningCeiling = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
-const REASONING_LEVELS: ReasoningCeiling[] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
-
-// Per-model knobs the wizard can write. apiKey lives at provider scope, not here.
-type ModelOptions = {
-	reasoning: ReasoningCeiling;
-	vision: boolean;
-	contextWindow?: number;
-};
+const THINKING_EFFORTS = ["minimal", "low", "medium", "high", "xhigh", "max"] as const;
+const THINKING_MODES = ["effort", "budget", "google-level", "anthropic-adaptive", "anthropic-budget-effort"] as const;
+type ThinkingLevel = (typeof THINKING_EFFORTS)[number];
+type ReasoningCeiling = "off" | ThinkingLevel;
+const REASONING_LEVELS: ReasoningCeiling[] = ["off", ...THINKING_EFFORTS];
 
 type ModelsConfig = {
 	providers?: Record<string, any>;
@@ -134,22 +133,36 @@ function stripSuffix(pathname: string, suffix: string): string {
 	return pathname.endsWith(suffix) ? pathname.slice(0, -suffix.length) || "/" : pathname;
 }
 
-function normalizeEndpoint(input: string, api: ProviderApi): string {
+function supportsModelProbe(api: unknown): boolean {
+	return api === "openai-completions" || api === "openai-responses";
+}
+
+function parseEndpoint(input: string): URL {
 	const url = new URL(addDefaultScheme(input.trim()));
+	if (url.protocol !== "http:" && url.protocol !== "https:") {
+		throw new Error("Use an HTTP or HTTPS URL.");
+	}
+	if (url.username || url.password || url.hash) {
+		throw new Error("Use a URL without credentials or a fragment.");
+	}
+	return url;
+}
+
+function normalizeEndpoint(input: string, api: string): string {
+	const url = parseEndpoint(input);
 	let pathname = url.pathname.replace(/\/+$/, "") || "/";
 
-	if (api === "openai-completions") {
+	if (supportsModelProbe(api)) {
 		pathname = stripSuffix(pathname, "/chat/completions");
 		pathname = stripSuffix(pathname, "/responses");
 		pathname = stripSuffix(pathname, "/completions");
 		pathname = stripSuffix(pathname, "/models");
-	} else {
+	} else if (api === "anthropic-messages") {
 		pathname = stripSuffix(pathname, "/messages");
 	}
 
 	pathname = pathname === "/" ? "" : pathname;
-	const port = url.port ? `:${url.port}` : "";
-	return `${url.protocol}//${url.hostname}${port}${pathname}`;
+	return `${url.origin}${pathname}`;
 }
 
 function slugify(value: string): string {
@@ -392,11 +405,13 @@ async function pickMany(
 	ctx: CommandContext,
 	title: string,
 	items: ProbeItem[],
+	options: { selected?: readonly string[]; itemName?: string } = {},
 ): Promise<string[] | null> {
+	const itemName = options.itemName ?? "model";
 	return await ctx.ui.custom<string[] | null>((tui, theme, _kb, done) => {
 		let cursor = 0;
 		let query = "";
-		const selected = new Set<string>();
+		const selected = new Set(options.selected);
 		let cachedLines: string[] | undefined;
 		let cachedWidth: number;
 		const maxVisible = 12;
@@ -435,7 +450,7 @@ async function pickMany(
 				add();
 
 				if (visibleItems.length === 0) {
-					add(theme.fg("warning", " No matching models."));
+					add(theme.fg("warning", ` No matching ${itemName}s.`));
 				} else {
 					const start = Math.max(0, Math.min(cursor - Math.floor(maxVisible / 2), Math.max(0, visibleItems.length - maxVisible)));
 					const end = Math.min(visibleItems.length, start + maxVisible);
@@ -462,7 +477,7 @@ async function pickMany(
 				add();
 				add(theme.fg("dim", " Type to search • ↑↓ move (wraps) • space toggle • enter confirm • backspace delete • esc cancel"));
 				if (selected.size === 0) {
-					add(theme.fg("warning", " Select at least one model before confirming."));
+					add(theme.fg("warning", ` Select at least one ${itemName} before confirming.`));
 				}
 				add(border);
 
@@ -539,6 +554,129 @@ async function promptApiKey(
 	return { mode: "literal", value: trimmed };
 }
 
+function selectApi(
+	ctx: CommandContext,
+	{ current, inheritedApi, includeOllama }: { current?: string; inheritedApi?: string; includeOllama?: boolean } = {},
+): Promise<string | null> {
+	const apis: readonly string[] = IS_OMP ? OMP_APIS : PI_APIS;
+	const items: SelectItem[] = apis.map((api) => ({ value: api, label: api }));
+	if (current && !apis.includes(current)) {
+		items.unshift({ value: current, label: current, description: "Keep the existing protocol" });
+	}
+	if (includeOllama) items.push({ value: "ollama", label: "Ollama (OpenAI Chat Completions)" });
+	if (inheritedApi !== undefined) {
+		items.unshift({ value: "", label: `Inherit provider API${inheritedApi ? ` (${inheritedApi})` : ""}` });
+	}
+	return selectOne(ctx, "API protocol", items, {
+		initialIndex: Math.max(0, items.findIndex((item) => item.value === (current ?? ""))),
+	});
+}
+
+function suggestedThinkingMode(api?: string): (typeof THINKING_MODES)[number] {
+	if (api?.startsWith("google")) return "google-level";
+	if (api?.startsWith("anthropic") || api === "bedrock-converse-stream") return "budget";
+	return "effort";
+}
+
+function thinkingEfforts(thinking: unknown): ThinkingLevel[] {
+	const efforts = Array.isArray(thinking) ? thinking : thinkingRecord(thinking)?.efforts;
+	return Array.isArray(efforts) ? THINKING_EFFORTS.filter((level) => efforts.includes(level)) : [];
+}
+
+function thinkingRecord(thinking: unknown): Record<string, unknown> | undefined {
+	return thinking && typeof thinking === "object" && !Array.isArray(thinking)
+		? thinking as Record<string, unknown>
+		: undefined;
+}
+
+function clearThinking(entry: any, reasoning?: boolean) {
+	if (reasoning === undefined) delete entry.reasoning;
+	else entry.reasoning = reasoning;
+	delete entry.thinking;
+	delete entry.thinkingLevelMap;
+}
+
+async function editOmpThinking(
+	ctx: CommandContext, providerId: string, modelId: string, model: any, provider: any,
+): Promise<void> {
+	const effectiveApi = model.api ?? provider.api;
+	const stored = thinkingRecord(model.thinking);
+	const current = model.reasoning === false ? "off"
+		: model.thinking || model.thinkingLevelMap ? "custom" : model.reasoning === true ? "enabled" : "inherit";
+	const actions: SelectItem[] = [
+		{ value: "inherit", label: "Inherit OMP defaults", description: "Remove model-level reasoning and thinking overrides" },
+		{ value: "off", label: "Disable reasoning", description: "Mark this model as non-reasoning" },
+		{ value: "enabled", label: "Enable reasoning with OMP defaults", description: "Do not override the available or default levels" },
+		{ value: "custom", label: "Configure thinking", description: "Choose the mode, allowed levels, and default level" },
+		{ value: "ceiling", label: "Set a ceiling / provider alias", description: "Use a preset ladder or map xhigh/max to a provider-specific value" },
+	];
+	const action = await selectOne(ctx, `Reasoning for ${modelId}`, actions, {
+		initialIndex: Math.max(0, actions.findIndex((item) => item.value === current)),
+	});
+	if (!action) return;
+	if (action === "ceiling") {
+		await editReasoningCeiling(ctx, providerId, modelId, model);
+		return;
+	}
+	if (action !== "custom") {
+		await mutateModel(ctx, providerId, modelId, (entry) => {
+			clearThinking(entry, action === "inherit" ? undefined : action === "enabled");
+		});
+		return;
+	}
+
+	const registered = ctx.modelRegistry.find(providerId, modelId) as { thinking?: unknown } | undefined;
+	const effective = registered?.thinking;
+	const resolved = thinkingRecord(effective);
+	const preferredMode = THINKING_MODES.find((item) => item === stored?.mode)
+		?? THINKING_MODES.find((item) => item === resolved?.mode)
+		?? suggestedThinkingMode(effectiveApi);
+	const mode = await selectOne(ctx, "Thinking mode", [...THINKING_MODES], {
+		initialIndex: THINKING_MODES.indexOf(preferredMode),
+	});
+	if (!mode) return;
+
+	const selected = await pickMany(ctx, "Allowed thinking levels", THINKING_EFFORTS.map((level) => ({
+		value: level, label: level,
+	})), { itemName: "level", selected: thinkingEfforts(model.thinking ?? effective) });
+	if (!selected) return;
+	const efforts = THINKING_EFFORTS.filter((level) => selected.includes(level));
+	const defaults: SelectItem[] = [
+		{ value: "", label: "Use OMP's default level" },
+		...efforts.map((level) => ({ value: level, label: level })),
+	];
+	const defaultHint = stored ? stored.defaultLevel : resolved?.defaultLevel;
+	const defaultLevel = await selectOne(ctx, "Default thinking level", defaults, {
+		initialIndex: Math.max(0, defaults.findIndex((item) => item.value === defaultHint)),
+	});
+	if (defaultLevel === null) return;
+
+	await mutateModel(ctx, providerId, modelId, (entry) => {
+		entry.reasoning = true;
+		entry.thinking = { ...thinkingRecord(entry.thinking), mode, efforts };
+		if (defaultLevel) entry.thinking.defaultLevel = defaultLevel;
+		else delete entry.thinking.defaultLevel;
+	});
+}
+
+async function editReasoningCeiling(ctx: CommandContext, providerId: string, modelId: string, model: any) {
+	const reasoning = await promptReasoning(ctx, readReasoningCeiling(model));
+	if (reasoning === null) return;
+	let wireOverride: string | undefined;
+	if (reasoning === "xhigh" || reasoning === "max") {
+		const value = await promptReasoningProviderString(ctx, reasoning, readReasoningProviderString(model, reasoning));
+		if (value === null) return;
+		wireOverride = value;
+	}
+	await mutateModel(ctx, providerId, modelId, (entry, provider) => {
+		if (IS_OMP && reasoning === "off") {
+			clearThinking(entry, false);
+			return;
+		}
+		applyReasoning(entry, reasoning, wireOverride, entry.api ?? provider?.api);
+	});
+}
+
 function reasoningLabel(level: ReasoningCeiling): string {
 	if (level === "off") return "Off - no reasoning";
 	if (level === "max") return "max - maximum reasoning (only if the model supports it)";
@@ -564,14 +702,14 @@ async function promptReasoningProviderString(
 	ctx: CommandContext,
 	level: "xhigh" | "max",
 	current?: string,
-): Promise<string | undefined> {
+): Promise<string | null | undefined> {
 	const value = await ctx.ui.input(
-		`${level} provider value (blank = ${level})`,
-		current && current !== level ? `current: ${current}` : `e.g. ${level === "xhigh" ? "max" : "maximum"} (leave blank to send "${level}")`,
+		`${level} provider value (blank = keep, "-" = use ${level})`,
+		current ?? `e.g. ${level === "xhigh" ? "max" : "maximum"}`,
 	);
-	if (value === undefined) return undefined;
+	if (value === undefined) return null;
 	const trimmed = value.trim();
-	return trimmed || undefined;
+	return trimmed === "-" ? undefined : trimmed || current;
 }
 
 
@@ -622,11 +760,8 @@ async function promptMaxTokens(ctx: CommandContext, current?: number): Promise<n
 	return parsed;
 }
 
-// Read the reasoning ceiling + vision flags already stored on a model entry,
-// mirroring pi / omp thinking metadata so edit defaults match reality.
-function readModelOptions(model: any): ModelOptions {
-	const vision = Array.isArray(model?.input) ? model.input.includes("image") : true;
-	const contextWindow = typeof model?.contextWindow === "number" ? model.contextWindow : undefined;
+// Read the existing limit for the Pi and ceiling editors.
+function readReasoningCeiling(model: any): ReasoningCeiling {
 	if (
 		!model ||
 		model.reasoning === false ||
@@ -635,7 +770,7 @@ function readModelOptions(model: any): ModelOptions {
 		model.thinking?.mode === "off" ||
 		model.thinking?.defaultLevel === "off"
 	) {
-		return { reasoning: "off", vision, contextWindow };
+		return "off";
 	}
 
 	// 1. Native OMP thinking.efforts metadata: highest recognized effort determines ceiling.
@@ -649,7 +784,7 @@ function readModelOptions(model: any): ModelOptions {
 		for (let i = REASONING_LEVELS.length - 1; i >= 1; i--) {
 			const level = REASONING_LEVELS[i];
 			if (efforts.includes(level)) {
-				return { reasoning: level, vision, contextWindow };
+				return level;
 			}
 		}
 	}
@@ -659,7 +794,7 @@ function readModelOptions(model: any): ModelOptions {
 		typeof model?.thinking?.defaultLevel === "string" &&
 		(REASONING_LEVELS as readonly string[]).includes(model.thinking.defaultLevel)
 	) {
-		return { reasoning: model.thinking.defaultLevel as ReasoningCeiling, vision, contextWindow };
+		return model.thinking.defaultLevel as ReasoningCeiling;
 	}
 
 	// 2. Fall back to legacy thinkingLevelMap.
@@ -683,7 +818,7 @@ function readModelOptions(model: any): ModelOptions {
 			if (!found) ceiling = "off";
 		}
 	}
-	return { reasoning: ceiling, vision, contextWindow };
+	return ceiling;
 }
 
 function readReasoningProviderString(model: any, level: "xhigh" | "max"): string | undefined {
@@ -704,16 +839,13 @@ async function promptModelIdsOneByOne(
 			? "e.g. claude-sonnet-4-5 (blank to finish)"
 			: style === "ollama"
 				? "e.g. llama3.1:8b or qwen2.5-coder:7b (blank to finish)"
-				: "e.g. gpt-4o-mini or qwen/qwen3-coder (blank to finish)";
-	const nextPlaceholder =
-		style === "anthropic"
-			? "another Anthropic-style model id (blank to finish)"
-			: style === "ollama"
-				? "another Ollama model id (blank to finish)"
-				: "another OpenAI-style model id (blank to finish)";
+				: style === "openai"
+					? "e.g. gpt-4o-mini or qwen/qwen3-coder (blank to finish)"
+					: "Enter the model ID used by the provider";
 
 	while (true) {
-		const value = await ctx.ui.input(modelIds.length === 0 ? "Model id" : "Add another model id", modelIds.length === 0 ? firstPlaceholder : nextPlaceholder);
+		const first = modelIds.length === 0;
+		const value = await ctx.ui.input(first ? "Model id" : "Add another model id", first ? firstPlaceholder : "Blank to finish");
 		if (value === undefined) return null;
 		const trimmed = value.trim();
 		if (!trimmed) {
@@ -738,7 +870,7 @@ async function promptModelIdsOneByOne(
 //   Legacy {xhigh: "max"} remains ceiling xhigh with wire override "max".
 // - compat.reasoningEffortMap is populated only for non-default wire values, preserving unrelated compat fields.
 // - off cleans up reasoning, thinking, thinkingLevelMap, and xhigh/max entries in compat.reasoningEffortMap.
-function applyReasoning(entry: any, ceiling: ReasoningCeiling, providerStringOverride?: string, api?: ProviderApi) {
+function applyReasoning(entry: any, ceiling: ReasoningCeiling, providerStringOverride?: string, api?: string) {
 	const override = providerStringOverride?.trim();
 	const compat = entry.compat && typeof entry.compat === "object" ? entry.compat : undefined;
 	const effortMap = compat?.reasoningEffortMap && typeof compat.reasoningEffortMap === "object"
@@ -790,8 +922,8 @@ function applyReasoning(entry: any, ceiling: ReasoningCeiling, providerStringOve
 	// Preserves unrelated thinking metadata (e.g. effortMap, effortBudgets, effortRouting).
 	const canonicalEfforts = REASONING_LEVELS.filter((l): l is Exclude<ReasoningCeiling, "off"> => l !== "off");
 	const ceilingIndex = canonicalEfforts.indexOf(ceiling as Exclude<ReasoningCeiling, "off">);
-	const resolvedApi: ProviderApi = api || (entry?.api as ProviderApi) || "openai-completions";
-	const mode = resolvedApi === "anthropic-messages" ? "anthropic-adaptive" : "effort";
+	const resolvedApi = api ?? entry.api;
+	const mode = existingThinking?.mode ?? (resolvedApi === "anthropic-messages" ? "anthropic-adaptive" : suggestedThinkingMode(resolvedApi));
 	entry.thinking = {
 		...(existingThinking ?? {}),
 		mode,
@@ -856,37 +988,25 @@ function applyReasoning(entry: any, ceiling: ReasoningCeiling, providerStringOve
 	}
 }
 
-function buildModelEntry(id: string, opts: ModelOptions, providerStringOverride?: string, api?: ProviderApi): any {
-	const entry: Record<string, unknown> = {
-		id,
-		// Default to text+image so pi forwards images upstream. Without this,
-		// custom models default to text-only and images are silently dropped.
-		input: opts.vision ? ["text", "image"] : ["text"],
-	};
-
-	if (typeof opts.contextWindow === "number" && opts.contextWindow > 0) {
-		entry.contextWindow = opts.contextWindow;
-	}
-
-	applyReasoning(entry, opts.reasoning, providerStringOverride, api);
+function buildModelEntry(id: string, api?: string): Record<string, unknown> {
+	const entry: Record<string, unknown> = { id, input: ["text", "image"] };
+	if (!IS_OMP) applyReasoning(entry, "xhigh", undefined, api);
 	return entry;
 }
 
 function buildProviderConfig(
 	style: ProviderStyle,
-	api: ProviderApi,
+	api: string,
 	baseUrl: string,
 	apiKey: { mode: ApiKeyMode; value?: string },
 	modelIds: string[],
-	opts: ModelOptions,
-	providerStringOverride?: string,
 ) {
 	const serializedApiKey = serializeApiKey(apiKey.mode, apiKey.value, style);
 	const config: any = {
 		baseUrl,
 		api,
 		...(serializedApiKey ? { apiKey: serializedApiKey } : {}),
-		models: modelIds.map((id) => buildModelEntry(id, opts, providerStringOverride, api)),
+		models: modelIds.map((id) => buildModelEntry(id, api)),
 	};
 
 	if (style === "ollama") {
@@ -928,8 +1048,8 @@ function providerModelItems(provider: any): SelectItem[] {
 
 			const details: string[] = [];
 			if (model && typeof model === "object") {
-				const opts = readModelOptions(model);
-				if (opts.reasoning !== "off") details.push(`reasoning:${opts.reasoning}`);
+				const reasoning = describeModelReasoning(model);
+				if (reasoning !== "off" && reasoning !== "inherited") details.push(`reasoning:${reasoning}`);
 				if (Array.isArray(model.input) && model.input.includes("image")) details.push("vision");
 				if (typeof model.contextWindow === "number") details.push(`context ${model.contextWindow}`);
 				if (typeof model.maxTokens === "number") details.push(`max ${model.maxTokens}`);
@@ -945,12 +1065,23 @@ function providerModelItems(provider: any): SelectItem[] {
 		.filter((item): item is SelectItem => item !== null);
 }
 
+function describeModelReasoning(model: any): string {
+	if (!IS_OMP) return readReasoningCeiling(model);
+	if (model?.reasoning === false) return "off";
+	const efforts = thinkingEfforts(model?.thinking);
+	if (efforts.length) {
+		const thinking = thinkingRecord(model.thinking);
+		return `${efforts.join("/")}${thinking?.defaultLevel ? ` (default: ${thinking.defaultLevel})` : ""}`;
+	}
+	if (model?.thinkingLevelMap) return readReasoningCeiling(model);
+	return model?.reasoning === true ? "enabled (OMP defaults)" : "inherited";
+}
+
 function normalizeStoredEndpoint(provider: any): string {
 	const endpoint = typeof provider?.baseUrl === "string" ? provider.baseUrl.trim() : "";
 	if (!endpoint) return "";
-	const api: ProviderApi = provider?.api === "anthropic-messages" ? "anthropic-messages" : "openai-completions";
 	try {
-		return normalizeEndpoint(endpoint, api);
+		return normalizeEndpoint(endpoint, provider?.api ?? "openai-completions");
 	} catch {
 		return endpoint.replace(/\/+$/, "");
 	}
@@ -1023,7 +1154,9 @@ async function editSingleProvider(ctx: CommandContext, providerId: string) {
 		const action = await selectOne(ctx, `Edit ${providerId}`, [
 			{ value: "probe", label: "Re-probe for new models", description: "Query /models again and add ones not already configured" },
 			{ value: "context", label: "Set context window (all models)", description: `Apply one contextWindow to all ${modelCount} model${modelCount === 1 ? "" : "s"}` },
-			{ value: "models", label: "Edit per model", description: `${modelCount} model${modelCount === 1 ? "" : "s"} — reasoning, vision, context, max tokens, headers, delete` },
+			{ value: "models", label: "Edit per model", description: `${modelCount} model${modelCount === 1 ? "" : "s"} — API, base URL, reasoning, and other model settings` },
+			{ value: "api", label: "API protocol", suffix: ` • ${provider.api ?? "unset"}`, description: "Set the default protocol for models without an override" },
+			{ value: "baseUrl", label: "Base URL", suffix: ` • ${provider.baseUrl ?? "unset"}`, description: "Set the default endpoint for models without an override" },
 			{ value: "add", label: "Add models manually", description: "Type model ids to add" },
 			{ value: "rename", label: "Rename provider", description: "Change the provider name in the models config" },
 			{ value: "back", label: "Back", description: "Return to the provider list" },
@@ -1036,6 +1169,16 @@ async function editSingleProvider(ctx: CommandContext, providerId: string) {
 			await reprobeProvider(ctx, providerId);
 		} else if (action === "context") {
 			await setProviderContextWindow(ctx, providerId);
+		} else if (action === "api") {
+			const api = await selectApi(ctx, { current: provider.api });
+			if (api && api !== provider.api && await mutateProvider(ctx, providerId, (entry) => { entry.api = api; return true; })) {
+				ctx.ui.notify(`Updated the API protocol for "${providerId}".`, "info");
+			}
+		} else if (action === "baseUrl") {
+			const baseUrl = await promptBaseUrl(ctx, provider.baseUrl, provider.api);
+			if (baseUrl && baseUrl !== provider.baseUrl && await mutateProvider(ctx, providerId, (entry) => { entry.baseUrl = baseUrl; return true; })) {
+				ctx.ui.notify(`Updated the Base URL for "${providerId}".`, "info");
+			}
 		} else if (action === "add") {
 			await addModelsToProvider(ctx, providerId);
 		} else if (action === "rename") {
@@ -1127,56 +1270,14 @@ async function setProviderContextWindow(ctx: CommandContext, providerId: string)
 
 	const saved = await mutateProvider(ctx, providerId, (p) => {
 		const list = Array.isArray(p.models) ? p.models : [];
-		for (const m of list) {
-			const opts = readModelOptions(m);
-			opts.contextWindow = result === 0 ? undefined : result;
-			const wireOverride = (opts.reasoning === "xhigh" || opts.reasoning === "max")
-				? readReasoningProviderString(m, opts.reasoning)
-				: undefined;
-			const modelApi: ProviderApi = (m?.api as ProviderApi) || (p?.api as ProviderApi) || (provider?.api as ProviderApi) || "openai-completions";
-			const rebuilt = buildModelEntry(modelIdOf(m), opts, wireOverride, modelApi);
-			if (m?.api) rebuilt.api = m.api;
-			if (opts.reasoning === "off") {
-				delete m.reasoning;
-				delete m.thinking;
-				delete m.thinkingLevelMap;
-				delete rebuilt.thinking;
-				delete rebuilt.thinkingLevelMap;
-			} else {
-				if (m.thinking && typeof m.thinking === "object") {
-					rebuilt.thinking = { ...m.thinking, ...rebuilt.thinking };
-				}
-				if (!rebuilt.thinkingLevelMap) delete m.thinkingLevelMap;
+		for (let i = 0; i < list.length; i++) {
+			const model = list[i];
+			if (typeof model === "string") {
+				if (result !== 0) list[i] = { id: model, contextWindow: result };
+			} else if (model && typeof model === "object") {
+				if (result === 0) delete model.contextWindow;
+				else model.contextWindow = result;
 			}
-			if (m.compat && typeof m.compat === "object") {
-				const existingCompat = { ...m.compat };
-				let mergedEffortMap: Record<string, string> | undefined;
-				if (existingCompat.reasoningEffortMap && typeof existingCompat.reasoningEffortMap === "object") {
-					const { xhigh: _oldXhigh, max: _oldMax, ...unrelatedEffortMap } = existingCompat.reasoningEffortMap;
-					mergedEffortMap = { ...unrelatedEffortMap, ...(rebuilt.compat?.reasoningEffortMap ?? {}) };
-				} else if (rebuilt.compat?.reasoningEffortMap) {
-					mergedEffortMap = { ...rebuilt.compat.reasoningEffortMap };
-				}
-
-				const mergedCompat: Record<string, unknown> = {
-					...existingCompat,
-					...(rebuilt.compat ?? {}),
-				};
-				if (mergedEffortMap && Object.keys(mergedEffortMap).length > 0) {
-					mergedCompat.reasoningEffortMap = mergedEffortMap;
-				} else {
-					delete mergedCompat.reasoningEffortMap;
-				}
-
-				if (Object.keys(mergedCompat).length > 0) {
-					rebuilt.compat = mergedCompat;
-				} else {
-					delete rebuilt.compat;
-					delete m.compat;
-				}
-			}
-			Object.assign(m, rebuilt);
-			if (result === 0) delete m.contextWindow;
 		}
 		return true;
 	});
@@ -1268,40 +1369,43 @@ async function editSingleModel(ctx: CommandContext, providerId: string, modelId:
 			return false;
 		}
 
-		const opts = readModelOptions(model);
 		const ctxWin = typeof model.contextWindow === "number" ? model.contextWindow : "unset";
 		const maxTok = typeof model.maxTokens === "number" ? model.maxTokens : "unset";
 		const hasHeaders = model.headers && Object.keys(model.headers).length > 0;
-		const override = model.baseUrl || model.api ? "set" : "unset";
+		const visionEnabled = !Array.isArray(model.input) || model.input.includes("image");
 
 		const field = await selectOne(ctx, `Edit ${modelId}`, [
-			{ value: "reasoning", label: "Reasoning", suffix: ` • ${opts.reasoning}`, description: "Set the reasoning ceiling (off → max)" },
-			{ value: "vision", label: "Vision", suffix: ` • ${opts.vision ? "on" : "off"}`, description: "Toggle image input (text+image vs text-only)" },
+			{ value: "reasoning", label: "Reasoning", suffix: ` • ${describeModelReasoning(model)}`, description: IS_OMP ? "Inherit OMP defaults or choose mode, allowed levels and default" : "Set the reasoning ceiling (off → max)" },
+			{ value: "api", label: "API protocol", suffix: ` • ${model.api ?? "inherited"}`, description: "Override the provider protocol for this model" },
+			{ value: "baseUrl", label: "Base URL", suffix: ` • ${model.baseUrl ?? "inherited"}`, description: "Override the provider endpoint for this model" },
+			{ value: "vision", label: "Vision", suffix: ` • ${visionEnabled ? "on" : "off"}`, description: "Toggle image input (text+image vs text-only)" },
 			{ value: "context", label: "Context window", suffix: ` • ${ctxWin}`, description: "Max context tokens for this model" },
 			{ value: "maxtokens", label: "Max output tokens", suffix: ` • ${maxTok}`, description: "Max tokens this model may generate" },
-			{ value: "override", label: "Headers / endpoint override", suffix: ` • ${hasHeaders ? "headers" : override}`, description: "Per-model HTTP headers and api/baseUrl override" },
+			{ value: "headers", label: "HTTP headers", suffix: ` • ${hasHeaders ? "set" : "unset"}`, description: "Set headers for this model as JSON" },
 			{ value: "delete", label: "Delete this model", description: "Remove this model from the provider" },
 			{ value: "back", label: "Back", description: "Return to the model list" },
 		]);
 		if (!field || field === "back") return false;
 
 		if (field === "reasoning") {
-			const reasoning = await promptReasoning(ctx, opts.reasoning);
-			if (reasoning === null) continue;
-			let wireOverride: string | undefined;
-			if (reasoning === "xhigh" || reasoning === "max") {
-				wireOverride = await promptReasoningProviderString(
-					ctx,
-					reasoning,
-					readReasoningProviderString(model, reasoning),
-				);
-			}
-			await mutateModel(ctx, providerId, modelId, (m, p) => {
-				const modelApi: ProviderApi = (m?.api as ProviderApi) || (p?.api as ProviderApi) || (provider?.api as ProviderApi) || "openai-completions";
-				applyReasoning(m, reasoning, wireOverride, modelApi);
+			if (IS_OMP) await editOmpThinking(ctx, providerId, modelId, model, provider);
+			else await editReasoningCeiling(ctx, providerId, modelId, model);
+		} else if (field === "api") {
+			const api = await selectApi(ctx, { current: model.api, inheritedApi: provider.api });
+			if (api === null || api === (model.api ?? "")) continue;
+			await mutateModel(ctx, providerId, modelId, (entry) => {
+				if (api) entry.api = api;
+				else delete entry.api;
+			});
+		} else if (field === "baseUrl") {
+			const baseUrl = await promptBaseUrl(ctx, model.baseUrl, model.api ?? provider.api, true);
+			if (baseUrl === null || baseUrl === (model.baseUrl ?? "")) continue;
+			await mutateModel(ctx, providerId, modelId, (entry) => {
+				if (baseUrl) entry.baseUrl = baseUrl;
+				else delete entry.baseUrl;
 			});
 		} else if (field === "vision") {
-			const vision = await promptVision(ctx, opts.vision);
+			const vision = await promptVision(ctx, visionEnabled);
 			if (vision === null) continue;
 			await mutateModel(ctx, providerId, modelId, (m) => { m.input = vision ? ["text", "image"] : ["text"]; });
 		} else if (field === "context") {
@@ -1312,8 +1416,8 @@ async function editSingleModel(ctx: CommandContext, providerId: string, modelId:
 			const result = await promptMaxTokens(ctx, typeof model.maxTokens === "number" ? model.maxTokens : undefined);
 			if (result === null) continue;
 			await mutateModel(ctx, providerId, modelId, (m) => { if (result === 0) delete m.maxTokens; else m.maxTokens = result; });
-		} else if (field === "override") {
-			await editModelOverride(ctx, providerId, modelId);
+		} else if (field === "headers") {
+			await editModelHeaders(ctx, providerId, modelId, model.headers);
 		} else if (field === "delete") {
 			const ok = await ctx.ui.confirm("Delete model?", `Remove "${modelId}" from "${providerId}"?`);
 			if (!ok) continue;
@@ -1336,8 +1440,7 @@ async function mutateModel(ctx: CommandContext, providerId: string, modelId: str
 		const models = Array.isArray(p.models) ? p.models : [];
 		const index = models.findIndex((m: any) => modelIdOf(m) === modelId);
 		if (index === -1) return false;
-		// Strings become objects so per-field knobs have somewhere to live.
-		if (typeof models[index] === "string") models[index] = { id: modelId, input: ["text", "image"] };
+		if (typeof models[index] === "string") models[index] = { id: modelId };
 		mutate(models[index], p);
 		return true;
 	}).then((saved) => {
@@ -1346,43 +1449,41 @@ async function mutateModel(ctx: CommandContext, providerId: string, modelId: str
 	});
 }
 
-// Edit per-model HTTP headers and api/baseUrl endpoint override.
-async function editModelOverride(ctx: CommandContext, providerId: string, modelId: string) {
-	let model: any;
+async function promptBaseUrl(ctx: CommandContext, current: string | undefined, api: string | undefined, canInherit = false): Promise<string | null> {
+	const title = canInherit ? 'Model Base URL (blank = keep, "-" = inherit provider)' : "Provider Base URL (blank = keep)";
+	const input = await ctx.ui.input(title, current || "e.g. https://api.example.com/v1");
+	if (input === undefined) return null;
+	const value = input.trim();
+	if (!value) return current ?? "";
+	if (canInherit && value === "-") return "";
 	try {
-		model = findModel(loadModelsConfig().providers?.[providerId], modelId);
-	} catch {
-		model = undefined;
+		return canInherit ? parseEndpoint(value).href : normalizeEndpoint(value, api ?? "");
+	} catch (error) {
+		ctx.ui.notify(`Invalid endpoint: ${error instanceof Error ? error.message : String(error)}`, "error");
+		return null;
 	}
-	const currentBase = typeof model?.baseUrl === "string" ? model.baseUrl : "";
-	const currentHeaders = model?.headers && typeof model.headers === "object" ? JSON.stringify(model.headers) : "";
+}
 
-	const base = await ctx.ui.input("baseUrl override (blank = use provider, \"-\" to clear)", currentBase || "e.g. https://api.example.com/v1");
-	if (base === undefined) return;
-	const headers = await ctx.ui.input("Headers as JSON (blank = keep, \"-\" to clear)", currentHeaders || 'e.g. {"x-api-version":"2024-01"}');
-	if (headers === undefined) return;
-
-	let parsedHeaders: Record<string, string> | null | undefined;
-	const trimmedHeaders = headers.trim();
-	if (trimmedHeaders === "-") parsedHeaders = null;
-	else if (trimmedHeaders) {
-		try {
-			const obj = JSON.parse(trimmedHeaders);
-			if (!obj || typeof obj !== "object" || Array.isArray(obj)) throw new Error("not an object");
-			parsedHeaders = obj;
-		} catch (error) {
-			ctx.ui.notify(`Invalid headers JSON: ${error instanceof Error ? error.message : String(error)}`, "error");
-			return;
+async function editModelHeaders(ctx: CommandContext, providerId: string, modelId: string, current: unknown) {
+	const headers = await ctx.ui.input('Headers as JSON (blank = keep, "-" = clear)',
+		current && typeof current === "object" ? JSON.stringify(current) : 'e.g. {"x-api-version":"2024-01"}');
+	const value = headers?.trim();
+	if (!value) return;
+	if (value === "-") {
+		await mutateModel(ctx, providerId, modelId, (entry) => { delete entry.headers; });
+		return;
+	}
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(value);
+		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) || Object.values(parsed).some((item) => typeof item !== "string")) {
+			throw new Error("expected an object with string values");
 		}
+	} catch (error) {
+		ctx.ui.notify(`Invalid headers JSON: ${error instanceof Error ? error.message : String(error)}`, "error");
+		return;
 	}
-
-	await mutateModel(ctx, providerId, modelId, (m) => {
-		const trimmedBase = base.trim();
-		if (trimmedBase === "-") delete m.baseUrl;
-		else if (trimmedBase) m.baseUrl = trimmedBase;
-		if (parsedHeaders === null) delete m.headers;
-		else if (parsedHeaders) m.headers = parsedHeaders;
-	});
+	await mutateModel(ctx, providerId, modelId, (entry) => { entry.headers = parsed; });
 }
 
 function modelIdOf(model: any): string {
@@ -1418,12 +1519,9 @@ async function addModelEntriesToProvider(ctx: CommandContext, providerId: string
 		return;
 	}
 
-	// Added models default to reasoning on (xhigh ceiling) + text+image. Tune per
-	// model later via Edit provider → Edit a model.
 	const saved = await mutateProvider(ctx, providerId, (p) => {
 		const models = Array.isArray(p.models) ? p.models : [];
-		const providerApi: ProviderApi = (p?.api as ProviderApi) || "openai-completions";
-		for (const id of fresh) models.push(buildModelEntry(id, { reasoning: "xhigh", vision: true }, undefined, providerApi));
+		for (const id of fresh) models.push(buildModelEntry(id, p.api));
 		p.models = models;
 		return true;
 	});
@@ -1438,8 +1536,8 @@ async function reprobeProvider(ctx: CommandContext, providerId: string) {
 		ctx.ui.notify(`Could not read ${MODELS_JSON_PATH}: ${error instanceof Error ? error.message : String(error)}`, "error");
 		return;
 	}
-	if (provider?.api === "anthropic-messages") {
-		ctx.ui.notify("Anthropic-style endpoints don't expose /models. Use 'Add models manually'.", "warning");
+	if (!supportsModelProbe(provider?.api)) {
+		ctx.ui.notify("This wizard only probes OpenAI-compatible model lists. Use 'Add models manually'.", "warning");
 		return;
 	}
 	const baseUrl = typeof provider?.baseUrl === "string" ? provider.baseUrl : "";
@@ -1545,30 +1643,18 @@ async function deleteProviderFlow(ctx: CommandContext) {
 	}
 }
 
-async function promptProviderStyle(
-	ctx: CommandContext,
-): Promise<{ style: ProviderStyle; api: ProviderApi } | null> {
-	const providerStyleLabel = await selectOne(ctx, "Provider style", [
-		"OpenAI-compatible",
-		"Anthropic-compatible",
-		"Ollama-compatible",
-	]);
-	if (!providerStyleLabel) return null;
-
-	const style: ProviderStyle =
-		providerStyleLabel === "Anthropic-compatible"
-			? "anthropic"
-			: providerStyleLabel === "Ollama-compatible"
-				? "ollama"
-				: "openai";
-	const api: ProviderApi = style === "anthropic" ? "anthropic-messages" : "openai-completions";
-	return { style, api };
+async function promptProviderStyle(ctx: CommandContext): Promise<{ style: ProviderStyle; api: string } | null> {
+	const choice = await selectApi(ctx, { includeOllama: true });
+	if (!choice) return null;
+	if (choice === "ollama") return { style: "ollama", api: "openai-completions" };
+	const style = choice === "anthropic-messages" ? "anthropic" : supportsModelProbe(choice) ? "openai" : "other";
+	return { style, api: choice };
 }
 
 async function promptEndpoint(
 	ctx: CommandContext,
 	style: ProviderStyle,
-	api: ProviderApi,
+	api: string,
 ): Promise<{ normalized: string; raw: string } | null> {
 	const endpointInput = await ctx.ui.input(
 		"Endpoint",
@@ -1710,9 +1796,6 @@ async function addProviderFlow(ctx: CommandContext) {
 		endpoint.normalized,
 		apiKey,
 		dedupe(modelIds),
-		// New providers default to text+image, reasoning on (xhigh ceiling). Tune
-		// per model later via Edit provider → Edit a model.
-		{ reasoning: "xhigh", vision: true },
 	);
 	if (!(await persistProvider(ctx, providerId, providerConfig))) return;
 
@@ -1723,12 +1806,12 @@ async function addProviderFlow(ctx: CommandContext) {
 async function collectModelIds(
 	ctx: CommandContext,
 	style: ProviderStyle,
-	api: ProviderApi,
+	api: string,
 	apiKey: { mode: ApiKeyMode; value?: string },
 	normalizedEndpoint: string,
 	trimmedEndpointInput: string,
 ): Promise<string[] | null> {
-	if (api !== "openai-completions") {
+	if (!supportsModelProbe(api)) {
 		return promptModelIdsOneByOne(ctx, style);
 	}
 
