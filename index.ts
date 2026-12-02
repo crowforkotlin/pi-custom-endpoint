@@ -24,7 +24,17 @@ type ModelsConfig = {
 	providers?: Record<string, any>;
 };
 
-type ProbeItem = {
+type ModelCandidate = {
+	id: string;
+	name?: string;
+	input?: ("text" | "image")[];
+	contextWindow?: number;
+	maxTokens?: number;
+	reasoning?: boolean;
+	efforts?: ThinkingLevel[];
+};
+
+type PickItem = {
 	value: string;
 	label: string;
 	description?: string;
@@ -180,10 +190,6 @@ function suggestProviderId(endpoint: string): string {
 	return `custom-${hostSlug}`;
 }
 
-function dedupe(values: string[]): string[] {
-	return Array.from(new Set(values));
-}
-
 function buildProbeUrl(baseUrl: string): string {
 	const withSlash = baseUrl.endsWith("/") ? baseUrl : `${baseUrl}/`;
 	return new URL("models", withSlash).toString();
@@ -216,7 +222,57 @@ function serializeApiKey(mode: ApiKeyMode, value?: string, style?: ProviderStyle
 	return value;
 }
 
-async function probeOpenAIModels(baseUrl: string, apiKeyMode: ApiKeyMode, apiKeyValue?: string): Promise<ProbeItem[]> {
+function positiveTokenCount(value: unknown): number | undefined {
+	return typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : undefined;
+}
+
+function parseModelList(json: unknown): ModelCandidate[] {
+	const data = asRecord(json)?.data;
+	const rawModels: unknown[] = Array.isArray(json) ? json : Array.isArray(data) ? data : [];
+	const byId = new Map<string, ModelCandidate>();
+	for (const item of rawModels) {
+		const raw = asRecord(item);
+		if (!raw || typeof raw.id !== "string") continue;
+		const id = raw.id.trim();
+		if (!id || /[\x00-\x1f\x7f-\x9f]/.test(id) || byId.has(id)) continue;
+
+		const model: ModelCandidate = { id };
+		for (const label of [raw.magpie_label, raw.display_name]) {
+			if (typeof label !== "string") continue;
+			const name = label.replace(/[\x00-\x1f\x7f-\x9f]/g, " ").trim();
+			if (!name) continue;
+			if (name !== id) model.name = name;
+			break;
+		}
+
+		const input = asRecord(raw.modalities)?.input;
+		if (Array.isArray(input)) {
+			const supported = (["text", "image"] as const).filter((kind) => input.includes(kind));
+			if (supported.length > 0) model.input = supported;
+		}
+		model.contextWindow = positiveTokenCount(raw.context_window) ?? positiveTokenCount(raw.context_length);
+		model.maxTokens = positiveTokenCount(raw.max_output_tokens);
+
+		if (typeof raw.reasoning === "boolean") model.reasoning = raw.reasoning;
+		if (model.reasoning !== false) {
+			const supported = Array.isArray(raw.supported_reasoning_levels)
+				? raw.supported_reasoning_levels.map((level: unknown) => asRecord(level)?.effort)
+				: [];
+			const levels = Array.isArray(raw.reasoning_levels) && raw.reasoning_levels.length > 0
+				? raw.reasoning_levels : supported;
+			const efforts = thinkingEfforts(levels);
+			if (efforts.length > 0) {
+				model.reasoning = true;
+				model.efforts = efforts;
+			}
+		}
+
+		byId.set(id, model);
+	}
+	return [...byId.values()].sort((a, b) => (a.name ?? a.id).localeCompare(b.name ?? b.id) || a.id.localeCompare(b.id));
+}
+
+async function probeOpenAIModels(baseUrl: string, apiKeyMode: ApiKeyMode, apiKeyValue?: string): Promise<ModelCandidate[]> {
 	const headers: Record<string, string> = {
 		accept: "application/json",
 		"accept-encoding": "identity",
@@ -232,15 +288,7 @@ async function probeOpenAIModels(baseUrl: string, apiKeyMode: ApiKeyMode, apiKey
 		throw new Error(`Probe failed (${response.status} ${response.statusText})${body ? `: ${body.slice(0, 200)}` : ""}`);
 	}
 
-	const json = (await response.json()) as any;
-	const rawModels = Array.isArray(json) ? json : Array.isArray(json?.data) ? json.data : [];
-	const ids = dedupe(
-		rawModels
-			.map((item: any) => (typeof item?.id === "string" ? item.id.trim() : ""))
-			.filter(Boolean),
-	).sort((a, b) => a.localeCompare(b));
-
-	return ids.map((id) => ({ value: id, label: id }));
+	return parseModelList(await response.json());
 }
 
 function normalizeSelectItems(items: Array<string | SelectItem>): SelectItem[] {
@@ -404,7 +452,7 @@ async function selectOne(
 async function pickMany(
 	ctx: CommandContext,
 	title: string,
-	items: ProbeItem[],
+	items: PickItem[],
 	options: { selected?: readonly string[]; itemName?: string } = {},
 ): Promise<string[] | null> {
 	const itemName = options.itemName ?? "model";
@@ -537,6 +585,20 @@ async function pickMany(
 	});
 }
 
+function modelLabel(id: string, name?: string): string {
+	return name && name !== id ? `${name} (${id})` : id;
+}
+
+async function pickModels(ctx: CommandContext, title: string, models: ModelCandidate[]): Promise<ModelCandidate[] | null> {
+	const byId = new Map(models.map((model) => [model.id, model] as const));
+	const picked = await pickMany(ctx, title, models.map(({ id, name }) => ({
+		value: id,
+		label: modelLabel(id, name),
+	})));
+	if (!picked) return null;
+	return picked.map((id) => byId.get(id)).filter((model): model is ModelCandidate => model !== undefined);
+}
+
 async function promptApiKey(
 	ctx: CommandContext,
 ): Promise<{ mode: ApiKeyMode; value?: string } | null> {
@@ -579,11 +641,11 @@ function suggestedThinkingMode(api?: string): (typeof THINKING_MODES)[number] {
 }
 
 function thinkingEfforts(thinking: unknown): ThinkingLevel[] {
-	const efforts = Array.isArray(thinking) ? thinking : thinkingRecord(thinking)?.efforts;
+	const efforts = Array.isArray(thinking) ? thinking : asRecord(thinking)?.efforts;
 	return Array.isArray(efforts) ? THINKING_EFFORTS.filter((level) => efforts.includes(level)) : [];
 }
 
-function thinkingRecord(thinking: unknown): Record<string, unknown> | undefined {
+function asRecord(thinking: unknown): Record<string, unknown> | undefined {
 	return thinking && typeof thinking === "object" && !Array.isArray(thinking)
 		? thinking as Record<string, unknown>
 		: undefined;
@@ -600,7 +662,7 @@ async function editOmpThinking(
 	ctx: CommandContext, providerId: string, modelId: string, model: any, provider: any,
 ): Promise<void> {
 	const effectiveApi = model.api ?? provider.api;
-	const stored = thinkingRecord(model.thinking);
+	const stored = asRecord(model.thinking);
 	const current = model.reasoning === false ? "off"
 		: model.thinking || model.thinkingLevelMap ? "custom" : model.reasoning === true ? "enabled" : "inherit";
 	const actions: SelectItem[] = [
@@ -627,7 +689,7 @@ async function editOmpThinking(
 
 	const registered = ctx.modelRegistry.find(providerId, modelId) as { thinking?: unknown } | undefined;
 	const effective = registered?.thinking;
-	const resolved = thinkingRecord(effective);
+	const resolved = asRecord(effective);
 	const preferredMode = THINKING_MODES.find((item) => item === stored?.mode)
 		?? THINKING_MODES.find((item) => item === resolved?.mode)
 		?? suggestedThinkingMode(effectiveApi);
@@ -653,7 +715,7 @@ async function editOmpThinking(
 
 	await mutateModel(ctx, providerId, modelId, (entry) => {
 		entry.reasoning = true;
-		entry.thinking = { ...thinkingRecord(entry.thinking), mode, efforts };
+		entry.thinking = { ...asRecord(entry.thinking), mode, efforts };
 		if (defaultLevel) entry.thinking.defaultLevel = defaultLevel;
 		else delete entry.thinking.defaultLevel;
 	});
@@ -829,10 +891,10 @@ function readReasoningProviderString(model: any, level: "xhigh" | "max"): string
 	return undefined;
 }
 
-async function promptModelIdsOneByOne(
+async function promptManualModels(
 	ctx: CommandContext,
 	style: ProviderStyle,
-): Promise<string[] | null> {
+): Promise<ModelCandidate[] | null> {
 	const modelIds: string[] = [];
 	const firstPlaceholder =
 		style === "anthropic"
@@ -853,7 +915,7 @@ async function promptModelIdsOneByOne(
 				ctx.ui.notify("Add at least one model.", "warning");
 				continue;
 			}
-			return modelIds;
+			return modelIds.map((id) => ({ id }));
 		}
 		if (modelIds.includes(trimmed)) {
 			ctx.ui.notify(`Model already added: ${trimmed}`, "warning");
@@ -988,9 +1050,17 @@ function applyReasoning(entry: any, ceiling: ReasoningCeiling, providerStringOve
 	}
 }
 
-function buildModelEntry(id: string, api?: string): Record<string, unknown> {
-	const entry: Record<string, unknown> = { id, input: ["text", "image"] };
-	if (!IS_OMP) applyReasoning(entry, "xhigh", undefined, api);
+function buildModelEntry(model: ModelCandidate, api?: string): Record<string, unknown> {
+	const entry: Record<string, unknown> = { id: model.id, input: model.input ?? ["text", "image"] };
+	if (model.name !== undefined) entry.name = model.name;
+	if (model.contextWindow !== undefined) entry.contextWindow = model.contextWindow;
+	if (model.maxTokens !== undefined) entry.maxTokens = model.maxTokens;
+	if (model.reasoning !== undefined) entry.reasoning = model.reasoning;
+	if (IS_OMP && model.efforts) {
+		entry.thinking = { mode: suggestedThinkingMode(api), efforts: model.efforts };
+	} else if (!IS_OMP && model.reasoning === undefined) {
+		applyReasoning(entry, "xhigh", undefined, api);
+	}
 	return entry;
 }
 
@@ -999,14 +1069,14 @@ function buildProviderConfig(
 	api: string,
 	baseUrl: string,
 	apiKey: { mode: ApiKeyMode; value?: string },
-	modelIds: string[],
+	models: ModelCandidate[],
 ) {
 	const serializedApiKey = serializeApiKey(apiKey.mode, apiKey.value, style);
 	const config: any = {
 		baseUrl,
 		api,
 		...(serializedApiKey ? { apiKey: serializedApiKey } : {}),
-		models: modelIds.map((id) => buildModelEntry(id, api)),
+		models: models.map((model) => buildModelEntry(model, api)),
 	};
 
 	if (style === "ollama") {
@@ -1043,8 +1113,9 @@ function providerModelItems(provider: any): SelectItem[] {
 	const models = Array.isArray(provider?.models) ? provider.models : [];
 	return models
 		.map((model: any) => {
-			const id = typeof model === "string" ? model.trim() : typeof model?.id === "string" ? model.id.trim() : "";
+			const id = modelIdOf(model);
 			if (!id) return null;
+			const label = modelLabel(id, typeof model?.name === "string" ? model.name : undefined);
 
 			const details: string[] = [];
 			if (model && typeof model === "object") {
@@ -1057,7 +1128,7 @@ function providerModelItems(provider: any): SelectItem[] {
 
 			return {
 				value: id,
-				label: id,
+				label,
 				suffix: details.length > 0 ? ` • ${details.join(" • ")}` : "",
 				searchText: `${id} ${details.join(" ")}`,
 			};
@@ -1070,7 +1141,7 @@ function describeModelReasoning(model: any): string {
 	if (model?.reasoning === false) return "off";
 	const efforts = thinkingEfforts(model?.thinking);
 	if (efforts.length) {
-		const thinking = thinkingRecord(model.thinking);
+		const thinking = asRecord(model.thinking);
 		return `${efforts.join("/")}${thinking?.defaultLevel ? ` (default: ${thinking.defaultLevel})` : ""}`;
 	}
 	if (model?.thinkingLevelMap) return readReasoningCeiling(model);
@@ -1505,27 +1576,25 @@ function apiKeyFromProvider(provider: any): { mode: ApiKeyMode; value?: string }
 	return { mode: "literal", value: raw };
 }
 
-async function addModelEntriesToProvider(ctx: CommandContext, providerId: string, ids: string[]) {
-	const existing = new Set<string>();
-	try {
-		const provider = loadModelsConfig().providers?.[providerId];
-		for (const m of Array.isArray(provider?.models) ? provider.models : []) existing.add(modelIdOf(m));
-	} catch {
-		// fall through; mutateProvider re-reads and reports errors
-	}
-	const fresh = dedupe(ids).filter((id) => id && !existing.has(id));
-	if (fresh.length === 0) {
-		ctx.ui.notify("Nothing to add — all selected models already exist.", "info");
-		return;
-	}
-
+async function addModelEntriesToProvider(ctx: CommandContext, providerId: string, candidates: ModelCandidate[]) {
+	let added = 0;
 	const saved = await mutateProvider(ctx, providerId, (p) => {
 		const models = Array.isArray(p.models) ? p.models : [];
-		for (const id of fresh) models.push(buildModelEntry(id, p.api));
+		const existing = new Set(models.map(modelIdOf));
+		for (const model of candidates) {
+			if (existing.has(model.id)) continue;
+			existing.add(model.id);
+			models.push(buildModelEntry(model, p.api));
+			added++;
+		}
+		if (added === 0) {
+			ctx.ui.notify("Nothing to add — all selected models already exist.", "info");
+			return false;
+		}
 		p.models = models;
 		return true;
 	});
-	if (saved) ctx.ui.notify(`Added ${fresh.length} model${fresh.length === 1 ? "" : "s"} to "${providerId}".`, "info");
+	if (saved) ctx.ui.notify(`Added ${added} model${added === 1 ? "" : "s"} to "${providerId}".`, "info");
 }
 
 async function reprobeProvider(ctx: CommandContext, providerId: string) {
@@ -1547,7 +1616,7 @@ async function reprobeProvider(ctx: CommandContext, providerId: string) {
 	}
 
 	const apiKey = apiKeyFromProvider(provider);
-	let probed: ProbeItem[];
+	let probed: ModelCandidate[];
 	try {
 		ctx.ui.notify(`Probing ${buildProbeUrl(baseUrl)} ...`, "info");
 		probed = await probeOpenAIModels(baseUrl, apiKey.mode, apiKey.value);
@@ -1557,13 +1626,13 @@ async function reprobeProvider(ctx: CommandContext, providerId: string) {
 	}
 
 	const existing = new Set((Array.isArray(provider.models) ? provider.models : []).map(modelIdOf));
-	const novel = probed.filter((item) => !existing.has(item.value));
+	const novel = probed.filter((model) => !existing.has(model.id));
 	if (novel.length === 0) {
 		ctx.ui.notify("No new models — everything the endpoint returned is already configured.", "info");
 		return;
 	}
 
-	const picked = await pickMany(ctx, `New models for ${providerId}`, novel);
+	const picked = await pickModels(ctx, `New models for ${providerId}`, novel);
 	if (!picked || picked.length === 0) return;
 	await addModelEntriesToProvider(ctx, providerId, picked);
 }
@@ -1578,9 +1647,9 @@ async function addModelsToProvider(ctx: CommandContext, providerId: string) {
 	}
 	const style: ProviderStyle =
 		provider?.api === "anthropic-messages" ? "anthropic" : provider?.compat ? "ollama" : "openai";
-	const ids = await promptModelIdsOneByOne(ctx, style);
-	if (!ids || ids.length === 0) return;
-	await addModelEntriesToProvider(ctx, providerId, ids);
+	const models = await promptManualModels(ctx, style);
+	if (!models || models.length === 0) return;
+	await addModelEntriesToProvider(ctx, providerId, models);
 }
 
 async function deleteProviderFlow(ctx: CommandContext) {
@@ -1787,38 +1856,32 @@ async function addProviderFlow(ctx: CommandContext) {
 		);
 	}
 
-	const modelIds = await collectModelIds(ctx, style, api, apiKey, endpoint.normalized, endpoint.raw);
-	if (!modelIds || modelIds.length === 0) return;
+	const models = await collectModels(ctx, style, api, apiKey, endpoint.normalized, endpoint.raw);
+	if (!models || models.length === 0) return;
 
-	const providerConfig = buildProviderConfig(
-		style,
-		api,
-		endpoint.normalized,
-		apiKey,
-		dedupe(modelIds),
-	);
+	const providerConfig = buildProviderConfig(style, api, endpoint.normalized, apiKey, models);
 	if (!(await persistProvider(ctx, providerId, providerConfig))) return;
 
 	ctx.ui.notify(`Saved provider \"${providerId}\" to ${MODELS_JSON_PATH}`, "info");
 	ctx.ui.notify("Open /model to use your new provider.", "info");
 }
 
-async function collectModelIds(
+async function collectModels(
 	ctx: CommandContext,
 	style: ProviderStyle,
 	api: string,
 	apiKey: { mode: ApiKeyMode; value?: string },
 	normalizedEndpoint: string,
 	trimmedEndpointInput: string,
-): Promise<string[] | null> {
+): Promise<ModelCandidate[] | null> {
 	if (!supportsModelProbe(api)) {
-		return promptModelIdsOneByOne(ctx, style);
+		return promptManualModels(ctx, style);
 	}
 
 	const modelMode = await selectOne(ctx, "Models", ["Auto probe from /models", "Add manually"]);
 	if (!modelMode) return null;
 	if (modelMode !== "Auto probe from /models") {
-		return promptModelIdsOneByOne(ctx, style);
+		return promptManualModels(ctx, style);
 	}
 
 	try {
@@ -1826,16 +1889,16 @@ async function collectModelIds(
 		const probedModels = await probeOpenAIModels(normalizedEndpoint, apiKey.mode, apiKey.value);
 		if (probedModels.length === 0) {
 			ctx.ui.notify("Probe succeeded but returned no models. Switching to manual entry.", "warning");
-			return promptModelIdsOneByOne(ctx, style);
+			return promptManualModels(ctx, style);
 		}
-		return pickMany(ctx, "Select models", probedModels);
+		return pickModels(ctx, "Select models", probedModels);
 	} catch (error) {
 		const schemeHint = hasExplicitScheme(trimmedEndpointInput) ? "" : "\n\nNo http:// or https:// was provided.";
 		ctx.ui.notify(
 			`Auto probe failed: ${error instanceof Error ? error.message : String(error)}.${schemeHint}\n\nSwitching to manual entry.`,
 			"warning",
 		);
-		return promptModelIdsOneByOne(ctx, style);
+		return promptManualModels(ctx, style);
 	}
 }
 

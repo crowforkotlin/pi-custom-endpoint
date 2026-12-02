@@ -16,11 +16,10 @@ A better way to add custom providers for Pi and Oh My Pi (OMP).
   - API key (stored verbatim in the active models config)
   - none (writes a placeholder so the provider still loads)
   - existing `$ENV` and `!command` keys are still resolved when re-probing
-- Auto-probe `/models` for OpenAI Chat Completions and Responses endpoints (including Ollama's OpenAI-compatible endpoint)
-- Multi-select model picker for probed models
+- Auto-probe `/models` for OpenAI Chat Completions and Responses endpoints, including endpoints that expose route groups
+- Multi-select model picker that searches both advertised names and model IDs
 - Unique provider names — the wizard refuses to overwrite an existing provider
-- Image input enabled by default (`input: ["text", "image"]`) so vision-capable
-  models receive images instead of having them silently dropped
+- Use advertised text/image inputs when available; otherwise enable both by default
 - In OMP, inherit thinking defaults or set the mode, allowed levels, and default level per model
 - Safe delete flow for whole providers or individual models
 
@@ -129,7 +128,13 @@ Guides you through:
 - API key method (API key or none)
 - model discovery (auto-probe `/models` for OpenAI-compatible lists) or manual model entry
 
-Newly added models default to `input: ["text", "image"]`. In OMP, the wizard leaves `reasoning` and `thinking` unset instead of assigning `xhigh`. In Pi, the existing `xhigh` default is unchanged.
+For manual entries and model lists without capability metadata, the wizard defaults to `input: ["text", "image"]`, leaves `reasoning` and `thinking` unset in OMP, and keeps the existing `xhigh` default in Pi.
+
+### Import models and route groups
+
+Choose **Auto probe from /models** for an OpenAI Chat Completions or Responses endpoint. If the response includes a display name, the picker shows it next to the model ID, for example `My Route (group/my-route)`. You can search by either value. The wizard saves the name for display and uses the returned ID for requests.
+
+New entries also import advertised text/image input, context window, output limit, and reasoning support when present. In OMP, the wizard imports only recognized thinking levels and does not set a default level. Probed entries inherit the provider's selected API protocol. **Re-probe for new models** adds entries without changing existing model settings.
 
 ### Edit a provider
 
