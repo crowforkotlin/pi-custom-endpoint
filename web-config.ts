@@ -250,6 +250,7 @@ export async function startWebConfig(options: Options): Promise<WebConfigSession
 		["/", ["text/html", readFileSync(new URL("./web/index.html", import.meta.url))]],
 		["/app.js", ["text/javascript", readFileSync(new URL("./web/app.js", import.meta.url))]],
 		["/i18n.js", ["text/javascript", readFileSync(new URL("./web/i18n.js", import.meta.url))]],
+		["/controls.js", ["text/javascript", readFileSync(new URL("./web/controls.js", import.meta.url))]],
 		["/styles.css", ["text/css", readFileSync(new URL("./web/styles.css", import.meta.url))]],
 	]);
 	const token = randomBytes(32).toString("base64url");

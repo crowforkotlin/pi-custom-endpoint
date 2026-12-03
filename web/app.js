@@ -1,4 +1,5 @@
 import { bind, msg, setLanguage, systemLanguage } from "./i18n.js";
+import { choiceControl, closeChoices, icon } from "./controls.js";
 
 const $ = (id) => document.getElementById(id);
 const content = $("content");
@@ -16,8 +17,14 @@ let busy = false;
 let noticeTimer;
 let display = { language: "system", appearance: "system" };
 let pageMotion;
-const pageDuration = 460;
-const easing = "cubic-bezier(.4,0,.2,1)";
+let modelReturn;
+const languageChoice = choiceControl("system", [["system", msg("System language")], ["zh", "简体中文"], ["en", "English"]], {
+  label: msg("Language"), glyph: () => "language",
+});
+const appearanceChoice = choiceControl("system", [["system", msg("System appearance")], ["light", msg("Light")], ["dark", msg("Dark")]], {
+  label: msg("Appearance"), glyph: (value) => value,
+});
+$("preferences").append(languageChoice.element, appearanceChoice.element);
 
 function applyTheme() {
   document.documentElement.dataset.theme = display.appearance === "system" ? (dark.matches ? "dark" : "light") : display.appearance;
@@ -27,21 +34,23 @@ function applyDisplay() {
   const language = display.language === "system" ? systemLanguage(navigator.languages ?? [navigator.language]) : display.language;
   setLanguage(language);
   applyTheme();
-  $("language").value = display.language;
-  $("appearance").value = display.appearance;
+  languageChoice.set(display.language);
+  appearanceChoice.set(display.appearance);
 }
 
-async function saveDisplay() {
-  const preferences = $("preferences");
-  const next = { language: $("language").value, appearance: $("appearance").value };
-  for (const control of preferences.querySelectorAll("select")) control.disabled = true;
+async function saveDisplay(event) {
+  const trigger = event.currentTarget;
+  const controls = [languageChoice.element, appearanceChoice.element];
+  const next = { language: languageChoice.value, appearance: appearanceChoice.value };
+  for (const control of controls) control.disabled = true;
   try {
     display = await request("preferences", next);
   } catch (error) {
     notify(error.message, true);
   } finally {
     applyDisplay();
-    for (const control of preferences.querySelectorAll("select")) control.disabled = false;
+    for (const control of controls) control.disabled = false;
+    if (document.activeElement === document.body) trigger.focus({ preventScroll: true });
   }
 }
 
@@ -51,8 +60,8 @@ for (const [data, attribute] of [["text", undefined], ["label", "aria-label"], [
 applyDisplay();
 window.addEventListener("languagechange", () => { if (display.language === "system") applyDisplay(); });
 dark.addEventListener("change", applyTheme);
-$("language").addEventListener("change", saveDisplay);
-$("appearance").addEventListener("change", saveDisplay);
+languageChoice.element.addEventListener("change", saveDisplay);
+appearanceChoice.element.addEventListener("change", saveDisplay);
 
 function readToken() {
   const fromLink = location.hash.slice(1);
@@ -120,6 +129,7 @@ function notify(message, error, reload) {
 
 async function perform(operation) {
   if (busy) return;
+  closeChoices();
   busy = true;
   const workspace = $("workspace");
   const focused = document.activeElement;
@@ -133,12 +143,13 @@ async function perform(operation) {
     workspace.removeAttribute("aria-busy");
     if (document.activeElement === document.body) {
       if (focused instanceof HTMLElement && focused.isConnected && !focused.closest("dialog")) focused.focus();
-      else content.querySelector(".view:not(.leaving) h1")?.focus({ preventScroll: true });
+      else content.querySelector(".view h1")?.focus({ preventScroll: true });
     }
   }
 }
 
 function confirmAction(title, detail, action, destructive = false) {
+  closeChoices();
   bind($("confirm-title"), msg(title));
   bind($("confirm-text"), detail);
   bind($("confirm-action"), msg(action));
@@ -159,15 +170,10 @@ function textInput(value, attributes = {}) {
   return input;
 }
 
-function select(value, entries) {
-  const result = node("select");
-  for (const [id, label] of entries) {
-    const option = node("option", "", label);
-    option.value = id;
-    result.append(option);
-  }
-  result.value = value ?? "";
-  return result;
+function choiceField(label, control) {
+  const wrapper = node("div", "field");
+  wrapper.append(node("span", "", label), control.element);
+  return wrapper;
 }
 
 function field(label, control, hint, wide = false) {
@@ -241,7 +247,7 @@ function moveElements(list, before) {
   }
 }
 
-function renderSidebar() {
+function renderSidebar(animate = true) {
   for (const kind of ["providers", "backups"]) {
     const nav = $(`${kind}-nav`);
     if (kind === page) nav.setAttribute("aria-current", "page");
@@ -249,7 +255,8 @@ function renderSidebar() {
   }
   $("provider-nav").hidden = page !== "providers";
   const list = $("provider-list");
-  const before = new Map([...list.children].map((item) => [item.dataset.item, item.getBoundingClientRect()]));
+  const scroll = list.scrollTop;
+  const before = animate ? new Map([...list.children].map((item) => [item.dataset.item, item.getBoundingClientRect()])) : undefined;
   const query = search.value.trim().toLowerCase();
   list.replaceChildren();
   const providers = [...state.providers].sort((a, b) => a.id.localeCompare(b.id));
@@ -263,19 +270,37 @@ function renderSidebar() {
     list.append(item);
   }
   if (!list.children.length) list.append(node("p", "hint", msg(query ? "No matching providers." : "No providers yet.")));
-  moveElements(list, before);
+  list.scrollTop = scroll;
+  if (before) moveElements(list, before);
 }
 
 function navigate(next, provider = selected, model, adding = false) {
-  const direction = page === "backups" || (next === page && (addProvider || editModel !== undefined) && !adding && model === undefined) ? -1 : 1;
-  if (next === page && (next === "backups" || (provider === selected && model === editModel && adding === addProvider))) return;
-  page = next;
-  selected = provider;
-  editModel = model;
-  addProvider = adding;
-  render(direction);
-  if (content.getBoundingClientRect().top < 0) content.scrollIntoView({ block: "start", behavior: "instant" });
-  content.querySelector(".view:not(.leaving) h1")?.focus({ preventScroll: true });
+  closeChoices();
+  if (next === page && (next === "backups" || (provider === selected && model === editModel && adding === addProvider))) {
+    pageMotion?.cancel();
+    return;
+  }
+  const openingModel = page === "providers" && !addProvider && editModel === undefined && next === page && provider === selected && model !== undefined;
+  const restoring = next === "providers" && !adding && model === undefined && editModel !== undefined && modelReturn?.provider === provider;
+  const previous = openingModel ? { provider, model, scroll: window.scrollY } : restoring ? modelReturn : undefined;
+  changePage(() => {
+    page = next;
+    selected = provider;
+    editModel = model;
+    addProvider = adding;
+    modelReturn = openingModel ? previous : undefined;
+    render();
+    if (restoring) {
+      const rows = [...content.querySelectorAll("[data-model-id]")];
+      const target = previous.model === null ? content.querySelector("[data-model-add]") : rows.find((row) => row.dataset.modelId === previous.model);
+      window.scrollTo({ top: previous.scroll, behavior: "instant" });
+      (target ?? content.querySelector(".view h1"))?.focus({ preventScroll: true });
+    } else {
+      const top = content.getBoundingClientRect().top;
+      if (top < 0 || top > window.innerHeight * .6) content.scrollIntoView({ block: "start", behavior: "instant" });
+      content.querySelector(".view h1")?.focus({ preventScroll: true });
+    }
+  });
 }
 
 async function loadAndRender() {
@@ -313,13 +338,12 @@ function providerForm(provider) {
   const grid = node("div", "grid");
   const id = textInput("", { placeholder: "my-provider", required: true, maxLength: 120, pattern: "[a-zA-Z0-9][a-zA-Z0-9_.\\-]*" });
   const first = textInput("", { placeholder: msg("model-id or group/my-route"), required: true, maxLength: 2048 });
-  const api = select(provider?.api, apiOptions(provider?.api, msg("Select a protocol")));
-  api.required = adding;
+  const api = choiceControl(provider?.api, apiOptions(provider?.api, msg("Select a protocol")), { label: msg("API protocol") });
   const url = textInput(provider?.baseUrl, { type: "url", placeholder: "https://api.example.com/v1", required: adding, maxLength: 2048 });
   const secret = textInput("", { type: "password", autocomplete: "new-password", maxLength: 8192 });
   const clearKey = textInput("", { type: "checkbox" });
   if (adding) grid.append(field(msg("Provider ID"), id), field(msg("First model ID"), first));
-  grid.append(field(msg("API protocol"), api), field(msg("Base URL"), url));
+  grid.append(choiceField(msg("API protocol"), api), field(msg("Base URL"), url));
   grid.append(field(msg("API key"), secret, provider?.hasKey ? msg("A key is set. Leave blank to keep it.") : msg("Optional. Leave blank for a keyless endpoint.")));
   if (provider?.hasKey) grid.append(field(msg("Clear the saved API key"), clearKey));
   form.append(grid);
@@ -327,6 +351,10 @@ function providerForm(provider) {
     const providerId = adding ? id.value.trim() : provider.id;
     const data = { action: adding ? "add-provider" : "save-provider", provider: providerId };
     if (adding) {
+      if (!api.value) {
+        api.element.setAttribute("aria-invalid", "true");
+        throw new Error("Select a supported API protocol.");
+      }
       data.model = first.value.trim();
       if (state.builtins.includes(providerId)) {
         if (!(await confirmAction("Override a built-in provider?", msg("Adding {id} can override a built-in provider.", { id: providerId }), "Override"))) return;
@@ -358,13 +386,16 @@ function providerPage(provider) {
   ]));
   const models = card();
   const title = node("div", "heading");
-  title.append(node("h2", "", msg("Models")), button(msg("Add model"), "primary", () => navigate("providers", provider.id, null)));
+  const add = button(msg("Add model"), "primary", () => navigate("providers", provider.id, null));
+  add.dataset.modelAdd = "true";
+  title.append(node("h2", "", msg("Models")), add);
   models.append(title);
   if (!provider.models.length) models.append(node("p", "hint", msg("No model entries yet.")));
   else {
     const rows = node("div", "model-list");
     for (const model of provider.models) {
       const item = button("", "model-row", () => navigate("providers", provider.id, model.id));
+      item.dataset.modelId = model.id;
       const label = node("span");
       label.append(node("b", "", model.name || model.id));
       if (model.name && model.name !== model.id) label.append(node("small", "muted", model.id));
@@ -382,8 +413,8 @@ function reasoningControls(model) {
   const initial = model?.reasoning === false ? "off" : native ? "custom" : model?.reasoning === true ? "on" : "inherit";
   const choices = [["inherit", msg("Inherit defaults")], ["off", msg("Disabled")], ["on", msg("Enabled with defaults")]];
   if (state.isOmp) choices.push(["custom", msg("Configure thinking levels")]);
-  const reasoning = select(initial, choices);
-  const mode = select(state.modes.includes(model?.thinking?.mode) ? model.thinking.mode : "effort", state.modes.map((name) => [name, name]));
+  const reasoning = choiceControl(initial, choices, { label: msg("Reasoning") });
+  const mode = choiceControl(model?.thinking?.mode ?? "effort", state.modes.map((name) => [name, name]), { label: msg("Thinking mode") });
   const levels = model?.thinking?.efforts ?? [];
   const checkboxList = state.efforts.map((effort) => [effort, textInput("", { type: "checkbox", checked: levels.includes(effort) })]);
   const fieldset = node("fieldset", "wide");
@@ -394,18 +425,15 @@ function reasoningControls(model) {
     choicesRow.append(option);
   }
   fieldset.append(node("legend", "", msg("Allowed thinking levels")), choicesRow);
-  const defaultLevel = node("select");
+  const defaultLevel = choiceControl("", [], { label: msg("Default level") });
   const region = node("div", "thinking-region");
   const outer = node("div");
   const grid = node("div", "grid");
-  grid.append(field(msg("Thinking mode"), mode), field(msg("Default level"), defaultLevel), fieldset);
+  grid.append(choiceField(msg("Thinking mode"), mode), choiceField(msg("Default level"), defaultLevel), fieldset);
   outer.append(grid);
   region.append(outer);
   function refreshLevels(preferred) {
-    const next = select(preferred, [["", msg("Use OMP default")], ...checkboxList.filter(([, input]) => input.checked).map(([effort]) => [effort, effort])]);
-    const value = next.value;
-    defaultLevel.replaceChildren(...next.options);
-    defaultLevel.value = value || "";
+    defaultLevel.replace([["", msg("Use OMP default")], ...checkboxList.filter(([, input]) => input.checked).map(([effort]) => [effort, effort])], preferred);
   }
   function open() {
     const visible = reasoning.value === "custom";
@@ -414,7 +442,7 @@ function reasoningControls(model) {
   }
   refreshLevels(model?.thinking?.defaultLevel ?? "");
   open();
-  reasoning.addEventListener("change", open);
+  reasoning.element.addEventListener("change", open);
   checkboxList.forEach(([, input]) => input.addEventListener("change", () => refreshLevels(defaultLevel.value)));
   const read = () => ({ mode: mode.value, efforts: checkboxList.filter(([, input]) => input.checked).map(([effort]) => effort), defaultLevel: defaultLevel.value });
   const initialThinking = JSON.stringify(read());
@@ -432,13 +460,17 @@ function reasoningControls(model) {
 function modelPage(provider, model) {
   const adding = !model;
   const section = card();
-  section.append(heading(msg("PROVIDERS / MODELS"), adding ? msg("Add a model") : model.name || model.id,
-    adding ? msg("Add a model to {id}.", { id: provider.id }) : `${provider.id} / ${model.id}`, [button(msg("Back to provider"), "", () => navigate("providers", provider.id))]));
+  const navigation = node("div", "model-navigation");
+  const back = button("", "model-back", () => navigate("providers", provider.id));
+  back.append(icon("back"), node("span", "", msg("Back to provider")));
+  navigation.append(back);
+  section.append(navigation, heading(msg("PROVIDERS / MODELS"), adding ? msg("Add a model") : model.name || model.id,
+    adding ? msg("Add a model to {id}.", { id: provider.id }) : `${provider.id} / ${model.id}`));
   const form = node("form");
   const grid = node("div", "grid");
   const id = textInput(model?.id, { placeholder: msg("model-id or group/my-route"), maxLength: 2048, required: true });
   const display = textInput(model?.name, { placeholder: msg("Optional"), maxLength: 200 });
-  const api = select(model?.api, apiOptions(model?.api, msg("Inherit provider protocol")));
+  const api = choiceControl(model?.api, apiOptions(model?.api, msg("Inherit provider protocol")), { label: msg("API protocol") });
   const url = textInput(model?.baseUrl, { type: "url", placeholder: msg("Inherit provider URL"), maxLength: 2048 });
   const contextWindow = textInput(model?.contextWindow, { type: "number", step: "1", min: "1", placeholder: msg("Default") });
   const maxTokens = textInput(model?.maxTokens, { type: "number", step: "1", min: "1", placeholder: msg("Default") });
@@ -447,8 +479,8 @@ function modelPage(provider, model) {
   const thinking = reasoningControls(model);
   if (adding) grid.append(field(msg("Model ID"), id), field(msg("Display name"), display));
   else grid.append(field(msg("Display name"), display, msg("Leave blank to show the model ID."), true));
-  grid.append(field(msg("API protocol"), api), field(msg("Base URL"), url), field(msg("Context window"), contextWindow), field(msg("Max output tokens"), maxTokens),
-    field(msg("Reasoning"), thinking.reasoning), field(msg("Allow image input"), image));
+  grid.append(choiceField(msg("API protocol"), api), field(msg("Base URL"), url), field(msg("Context window"), contextWindow), field(msg("Max output tokens"), maxTokens),
+    choiceField(msg("Reasoning"), thinking.reasoning), field(msg("Allow image input"), image));
   form.append(grid, thinking.region);
   const extra = [];
   if (!adding) extra.push(button(msg("Delete model"), "danger", async () => {
@@ -603,8 +635,10 @@ function backupPage() {
   return [summary, exporting, importing];
 }
 
-function render(direction = 0) {
-  renderSidebar();
+function render() {
+  pageMotion?.cancel();
+  closeChoices();
+  renderSidebar(false);
   const provider = state.providers.find((item) => item.id === selected);
   const model = provider?.models.find((item) => item.id === editModel);
   let sections;
@@ -622,39 +656,42 @@ function render(direction = 0) {
   }
   const incoming = node("div", "view");
   incoming.append(...sections);
-  const outgoing = content.querySelector(".view:not(.leaving)");
-  if (!direction || !outgoing || motion.matches || !incoming.animate) {
-    pageMotion?.finish();
-    content.replaceChildren(incoming);
-    return;
-  }
-  // Capture the active view's position before interrupting a rapid navigation.
-  const style = getComputedStyle(outgoing);
-  const start = { opacity: style.opacity, transform: style.transform };
-  pageMotion?.finish();
-  outgoing.classList.add("leaving");
+  content.replaceChildren(incoming);
+}
+
+function changePage(show) {
+  const outgoing = content.firstElementChild;
+  const opacity = outgoing ? getComputedStyle(outgoing).opacity : 1;
+  pageMotion?.cancel();
+  if (motion.matches || !outgoing?.animate) { show(); return; }
+
+  // Use the reference's fade easing without its full-width slide. Only one
+  // page is visible at a time; the header and sidebar never animate with it.
+  const easing = "cubic-bezier(.4,.4,.17,.9)";
   outgoing.inert = true;
-  outgoing.setAttribute("aria-hidden", "true");
-  content.append(incoming);
-  const distance = direction * 20;
-  const timing = { duration: pageDuration, easing };
-  const exit = outgoing.animate([start, { opacity: 0, transform: `translateX(${-distance}px)` }], { ...timing, fill: "forwards" });
-  const enter = incoming.animate([
-    { opacity: 0, transform: `translateX(${distance}px)` }, { opacity: 1, transform: "translateX(0)" },
-  ], timing);
+  const exit = outgoing.animate([{ opacity }, { opacity: 0 }], { duration: 90, easing, fill: "forwards" });
   const transition = {
+    cancel() {
+      pageMotion = undefined;
+      outgoing.inert = false;
+      exit.cancel();
+    },
     finish() {
       if (pageMotion !== transition) return;
-      pageMotion = undefined;
-      outgoing.remove();
-      exit.cancel();
-      enter.cancel();
-      content.classList.remove("transitioning");
+      transition.cancel();
+      show();
+      if (motion.matches) return;
+      const enter = content.firstElementChild.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 170, easing });
+      const entering = {
+        cancel() { pageMotion = undefined; enter.cancel(); },
+        finish() { entering.cancel(); },
+      };
+      pageMotion = entering;
+      enter.addEventListener("finish", () => { if (pageMotion === entering) pageMotion = undefined; }, { once: true });
     },
   };
   pageMotion = transition;
-  content.classList.add("transitioning");
-  enter.addEventListener("finish", transition.finish, { once: true });
+  exit.addEventListener("finish", transition.finish, { once: true });
 }
 
 let closingDialog = false;

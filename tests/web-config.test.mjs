@@ -57,7 +57,7 @@ test("serve bundled assets and restrict configuration access to the local sessio
 	const page = await get("/", {});
 	assert.match(page.headers.get("content-security-policy"), /frame-ancestors 'none'/);
 	assert.match(await expectStatus(page, 200), /Custom Endpoints/);
-	for (const [path, contentType] of [["/styles.css", /text\/css/], ["/app.js", /text\/javascript/], ["/i18n.js", /text\/javascript/]]) {
+	for (const [path, contentType] of [["/styles.css", /text\/css/], ["/app.js", /text\/javascript/], ["/i18n.js", /text\/javascript/], ["/controls.js", /text\/javascript/]]) {
 		const asset = await get(path, {});
 		assert.match(asset.headers.get("content-type"), contentType);
 		assert.ok(await expectStatus(asset, 200));
