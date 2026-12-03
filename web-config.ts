@@ -7,9 +7,12 @@ import type { BackupProviders } from "./config-backup.ts";
 
 type Fields = Record<string, unknown>;
 type Config = { providers?: Record<string, unknown> };
+export type DisplayPreferences = { language: "system" | "zh" | "en"; appearance: "system" | "light" | "dark" };
 type Options = {
 	load: () => Config;
 	save: (config: Config) => void;
+	loadPreferences: () => unknown;
+	savePreferences: (preferences: DisplayPreferences) => void;
 	isOmp: boolean;
 	builtins: ReadonlySet<string>;
 };
@@ -32,6 +35,17 @@ class RequestError extends Error {
 
 function object(value: unknown): Fields | undefined {
 	return value && typeof value === "object" && !Array.isArray(value) ? value as Fields : undefined;
+}
+
+function readDisplayPreferences(value: unknown): DisplayPreferences | undefined {
+	const preferences = object(value);
+	const language = preferences?.language;
+	const appearance = preferences?.appearance;
+	if ((language === "system" || language === "zh" || language === "en")
+		&& (appearance === "system" || appearance === "light" || appearance === "dark")) {
+		return { language, appearance };
+	}
+	return undefined;
 }
 
 function modelEntry(value: unknown): Fields {
@@ -232,11 +246,12 @@ function backupOperation<T>(operation: () => T): T {
 }
 
 export async function startWebConfig(options: Options): Promise<WebConfigSession> {
-	const assets = new Map([
+	const assets = new Map<string, readonly [string, Buffer]>([
 		["/", ["text/html", readFileSync(new URL("./web/index.html", import.meta.url))]],
 		["/app.js", ["text/javascript", readFileSync(new URL("./web/app.js", import.meta.url))]],
+		["/i18n.js", ["text/javascript", readFileSync(new URL("./web/i18n.js", import.meta.url))]],
 		["/styles.css", ["text/css", readFileSync(new URL("./web/styles.css", import.meta.url))]],
-	] as const);
+	]);
 	const token = randomBytes(32).toString("base64url");
 	const secret = Buffer.from(`Bearer ${token}`);
 	const revisionKey = randomBytes(32);
@@ -255,7 +270,7 @@ export async function startWebConfig(options: Options): Promise<WebConfigSession
 				throw new RequestError("This request is not allowed.", 403);
 			}
 			const path = req.url ?? "";
-			const asset = assets.get(path as "/" | "/app.js" | "/styles.css");
+			const asset = assets.get(path);
 			if (req.method === "GET" && asset) {
 				res.writeHead(200, { "Content-Type": `${asset[0]}; charset=utf-8` });
 				res.end(asset[1]);
@@ -263,16 +278,28 @@ export async function startWebConfig(options: Options): Promise<WebConfigSession
 			}
 			const auth = Buffer.from(req.headers.authorization ?? "");
 			if (auth.length !== secret.length || !timingSafeEqual(auth, secret)) throw new RequestError("Open the current link from /endpoint-custom-web.", 401);
+			if (req.method === "GET" && path === "/api/preferences") {
+				send(res, 200, readDisplayPreferences(options.loadPreferences()) ?? { language: "system", appearance: "system" });
+				return;
+			}
 			if (req.method === "GET" && path === "/api/state") {
 				const config = options.load();
 				send(res, 200, { revision: revision(config), isOmp: options.isOmp, apis, modes: MODES, efforts: EFFORTS, builtins: [...options.builtins],
 					providers: Object.entries(config.providers ?? {}).map(([id, value]) => providerView(id, value)) });
 				return;
 			}
-			if (req.method !== "POST" || !["/api/update", "/api/export", "/api/preview", "/api/import"].includes(path)) throw new RequestError("Not found.", 404);
+			if (req.method !== "POST" || !["/api/preferences", "/api/update", "/api/export", "/api/preview", "/api/import"].includes(path)) throw new RequestError("Not found.", 404);
 			if (req.headers.origin !== `http://${address}`) throw new RequestError("This request is not allowed.", 403);
 			const body = await readJson(req);
 			if (!active) throw new RequestError("The Web UI session has ended.", 403);
+			if (path === "/api/preferences") {
+				const preferences = readDisplayPreferences(body);
+				if (!preferences) throw new RequestError("Invalid display preferences.");
+				try { options.savePreferences(preferences); }
+				catch { throw new RequestError("Could not save display preferences.", 500); }
+				send(res, 200, preferences);
+				return;
+			}
 			const config = options.load();
 			if (path === "/api/export") {
 				const backup = backupOperation(() => createConfigBackup(config.providers ?? {}, password(body.password)));
