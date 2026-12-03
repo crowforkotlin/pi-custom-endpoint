@@ -117,6 +117,7 @@ The wizard can:
 1. Add a provider
 2. Edit a provider
 3. Delete a provider
+4. Export or import a configuration backup
 
 ### Add a provider
 
@@ -155,6 +156,34 @@ Pick a provider, then choose:
 
 Lists configured providers and removes the selected one after confirmation.
 
+### Export or import configuration
+
+- **Export configuration** writes a new `models-backup.json` in the current directory by default. Choose **No password** for readable JSON, or **Encrypt with a password** to protect the settings with AES-256-GCM and a key derived with scrypt. Password prompts are masked. Existing files are never overwritten.
+- **Import configuration** reads a backup made by this wizard. It asks for a password only for encrypted backups and rejects a wrong password or damaged encrypted file before writing settings. Review the provider IDs and provider-level Base URLs before confirming. Existing providers with the same ID are skipped.
+
+The backup includes supported provider and model settings such as API protocols, Base URLs, model IDs, token limits, and thinking options. It is not a copy of the entire models file. API keys (including `$ENV` and `!command` references), OAuth settings, HTTP headers, and unsupported fields are not transferred. Reconfigure authentication after import if your endpoint needs it. Base URLs containing user information, query strings, or fragments are rejected; do not export URLs with secrets embedded in the path. Only import backups from sources you trust.
+
+Run the backup format tests with Node.js 22.18 or newer:
+
+```bash
+node --test tests/config-backup.test.mjs
+```
+
+### Local browser editor
+
+Run `/endpoint-custom-web` in an interactive Pi or OMP session and open the printed link in a browser on the same machine. Keep that link private: it contains the session token. The editor listens only on `127.0.0.1` at a temporary port. Run `/endpoint-custom-web stop` to close it; ending the agent session also stops it.
+
+- **Providers**: search, add or delete providers and models; edit provider defaults, model overrides, token limits, image input, and OMP thinking levels. The editor never returns saved API keys or HTTP headers. A blank key field keeps the current key unless you explicitly clear it.
+- **Backups**: download JSON with or without password protection; preview and confirm imports. Both editors use the same backup format and skip existing provider IDs.
+
+The browser and terminal menus use the same models file. If it changes while the browser form is open, reload the settings before saving. The browser does not probe upstream model endpoints; continue to use `/endpoint-custom` for discovery. The UI has no external assets and respects the system's reduced-motion preference.
+
+Run the HTTP editor tests with Node.js 22.18 or newer:
+
+```bash
+node --test tests/web-config.test.mjs
+```
+
 ## How reasoning maps to Pi and OMP
 
 In OMP, go to **Edit per model → Reasoning → Configure thinking** to choose:
@@ -184,7 +213,7 @@ On Linux x86_64 with `python3`, `npm`, `curl` and Bubblewrap (`bwrap`), run from
 python3 -I tests/omp_compat.py
 ```
 
-No OMP installation or binary paths are needed. The script downloads OMP 19.1.0 and 19.4.1, verifies their SHA-256 checksums, and loads the checkout's `index.ts` in each version. It checks the registered slash commands and prints `PASS` for each version that registers `/endpoint-custom`. This test does not open the menu or call a model API.
+No OMP installation or binary paths are needed. The script downloads OMP 19.1.0 and 19.4.1, verifies their SHA-256 checksums, and loads the checkout's `index.ts` in each version. It prints `PASS` for each version that registers both `/endpoint-custom` and `/endpoint-custom-web`. This test does not open the menu, start the browser editor, or call a model API.
 
 The script uses separate temporary homes, leaves your installed OMP and `~/.omp` alone, and removes its downloads when it exits.
 
