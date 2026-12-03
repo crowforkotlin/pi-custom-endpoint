@@ -8,6 +8,20 @@ export const MAX_BACKUP_BYTES = 8 * 1024 * 1024;
 
 type BackupRecord = Record<string, unknown>;
 export type BackupProviders = Record<string, BackupRecord>;
+export function mergeBackupProviders(current: Record<string, unknown>, imported: BackupProviders, isOmp: boolean) {
+	const providers = { ...current };
+	let added = 0;
+	let skipped = 0;
+	for (const [id, entry] of Object.entries(imported)) {
+		if (Object.hasOwn(providers, id)) { skipped++; continue; }
+		const provider = { ...entry };
+		if (provider.baseUrl && (!isOmp || provider.auth !== "none")) provider.apiKey = "dummy";
+		providers[id] = provider;
+		added++;
+	}
+	return { providers, added, skipped };
+}
+
 type Encryption = { salt: Buffer; iv: Buffer; tag: Buffer; ciphertext: Buffer };
 type Backup = { providers: unknown } | { encryption: Encryption };
 

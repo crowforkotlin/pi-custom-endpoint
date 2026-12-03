@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>Custom Endpoints</title>
+  <link rel="stylesheet" href="/styles.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <header class="top glass">
+    <div class="brand"><span class="brand-mark" aria-hidden="true">✦</span><div>Custom Endpoints<small>LOCAL CONFIGURATION</small></div></div>
+    <span class="status" id="connection"><span></span> Connecting</span>
+  </header>
+  <main class="layout" id="workspace" hidden>
+    <aside class="sidebar glass" aria-label="Workspace navigation">
+      <nav aria-label="Configuration sections">
+        <button class="nav-item" type="button" id="providers-nav" aria-current="page">Providers</button>
+        <button class="nav-item" type="button" id="backups-nav">Backups</button>
+      </nav>
+      <section id="provider-nav" aria-label="Providers">
+        <div class="section-label"><label for="search">Your providers</label><button type="button" id="add-provider" class="icon" aria-label="Add provider">+</button></div>
+        <input type="search" id="search" placeholder="Search providers…" autocomplete="off">
+        <div id="provider-list" class="provider-list"></div>
+      </section>
+    </aside>
+    <section id="content" class="content" aria-label="Configuration details"></section>
+  </main>
+  <p id="startup" class="glass startup" role="status">Opening the local editor…</p>
+  <p id="notice" class="notice glass" role="status" hidden></p>
+  <dialog id="confirm-dialog" class="glass" aria-labelledby="confirm-title" aria-describedby="confirm-text">
+    <h2 id="confirm-title"></h2>
+    <p id="confirm-text"></p>
+    <div class="actions"><button type="button" id="confirm-cancel" autofocus>Cancel</button><button type="button" id="confirm-action" class="primary">Confirm</button></div>
+  </dialog>
+</body>
+</html>

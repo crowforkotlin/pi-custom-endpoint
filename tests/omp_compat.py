@@ -32,8 +32,9 @@ def stage_plugin(root, npm):
     subprocess.run([npm, "install", "--ignore-scripts", "--no-audit", "--no-fund", "--no-package-lock",
                     "--registry=https://registry.npmjs.org"], cwd=plugin, env=env, check=True, timeout=120)
     for filename in manifest["files"]:
-        if filename.endswith(".ts"):
-            shutil.copyfile(repo / filename, plugin / filename)
+        target = plugin / filename
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(repo / filename, target)
     return plugin / "index.ts"
 
 
@@ -81,12 +82,15 @@ def check_release(root, curl, bwrap, extension, version, expected_sha256):
                 continue
             if frame.get("id") != "check-load" or not frame.get("success"):
                 continue
-            if any(command.get("name") == "endpoint-custom" and command.get("source") == "extension"
-                   for command in frame["data"]["commands"]):
-                print(f"PASS OMP {version}: /endpoint-custom registered", flush=True)
+            registered = {command.get("name") for command in frame["data"]["commands"]
+                          if command.get("source") == "extension"}
+            missing = {"endpoint-custom", "endpoint-custom-web"} - registered
+            if not missing:
+                print(f"PASS OMP {version}: /endpoint-custom and /endpoint-custom-web registered", flush=True)
                 return
+            raise RuntimeError(f"FAIL OMP {version}: missing extension commands: {', '.join(sorted(missing))}")
     detail = result.stderr.strip() or f"OMP exited with code {result.returncode}"
-    raise RuntimeError(f"FAIL OMP {version}: /endpoint-custom not registered\n{detail}")
+    raise RuntimeError(f"FAIL OMP {version}: could not list extension commands\n{detail}")
 
 
 def main():

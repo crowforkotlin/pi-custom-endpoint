@@ -171,6 +171,21 @@ Run the backup format tests with Node.js 22.18 or newer:
 node --test tests/config-backup.test.mjs
 ```
 
+### Local browser editor
+
+Run `/endpoint-custom-web` in an interactive Pi or OMP session and open the printed link in a browser on the same machine. Keep that link private: it contains the session token. The editor listens only on `127.0.0.1` at a temporary port. Run `/endpoint-custom-web stop` to close it; ending the agent session also stops it.
+
+- **Providers**: search, add or delete providers and models; edit provider defaults, model overrides, token limits, image input, and OMP thinking levels. The editor never returns saved API keys or HTTP headers. A blank key field keeps the current key unless you explicitly clear it.
+- **Backups**: download JSON with or without password protection; preview and confirm imports. Both editors use the same backup format and skip existing provider IDs.
+
+The browser and terminal menus use the same models file. If it changes while the browser form is open, reload the settings before saving. The browser does not probe upstream model endpoints; continue to use `/endpoint-custom` for discovery. The UI has no external assets and respects the system's reduced-motion preference.
+
+Run the HTTP editor tests with Node.js 22.18 or newer:
+
+```bash
+node --test tests/web-config.test.mjs
+```
+
 ## How reasoning maps to Pi and OMP
 
 Pi and Oh My Pi (OMP) support canonical thinking levels from `off` through `max`
@@ -209,7 +224,7 @@ On Linux x86_64 with `python3`, `npm`, `curl` and Bubblewrap (`bwrap`), run from
 python3 -I tests/omp_compat.py
 ```
 
-No OMP installation or binary paths are needed. The script downloads OMP 19.1.0 and 19.4.1, verifies their SHA-256 checksums, and loads the checkout's `index.ts` in each version. It checks the registered slash commands and prints `PASS` for each version that registers `/endpoint-custom`. This test does not open the menu or call a model API.
+No OMP installation or binary paths are needed. The script downloads OMP 19.1.0 and 19.4.1, verifies their SHA-256 checksums, and loads the checkout's `index.ts` in each version. It prints `PASS` for each version that registers both `/endpoint-custom` and `/endpoint-custom-web`. This test does not open the menu, start the browser editor, or call a model API.
 
 The script uses separate temporary homes, leaves your installed OMP and `~/.omp` alone, and removes its downloads when it exits.
 

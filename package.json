@@ -36,6 +36,10 @@
   "files": [
     "index.ts",
     "config-backup.ts",
+    "web-config.ts",
+    "web/index.html",
+    "web/styles.css",
+    "web/app.js",
     "README.md",
     "LICENSE"
   ],

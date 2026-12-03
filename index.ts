@@ -6,8 +6,10 @@ import { closeSync, constants, existsSync, fstatSync, mkdirSync, openSync, readF
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
-import { createConfigBackup, MAX_BACKUP_BYTES, parseConfigBackup, readBackupProviders } from "./config-backup.ts";
+import { createConfigBackup, MAX_BACKUP_BYTES, mergeBackupProviders, parseConfigBackup, readBackupProviders } from "./config-backup.ts";
 import type { BackupProviders } from "./config-backup.ts";
+import { startWebConfig } from "./web-config.ts";
+import type { WebConfigSession } from "./web-config.ts";
 
 type ProviderApi = "openai-completions" | "anthropic-messages";
 type ProviderStyle = "openai" | "anthropic" | "ollama";
@@ -97,7 +99,7 @@ function loadModelsConfig(): ModelsConfig {
 function saveModelsConfig(config: ModelsConfig) {
 	ensureConfigDir();
 	const content = IS_YAML_CONFIG ? stringifyYaml(config, { lineWidth: 0 }) : JSON.stringify(config, null, 2);
-	writeFileSync(MODELS_JSON_PATH, `${content.trimEnd()}\n`, "utf8");
+	writeFileSync(MODELS_JSON_PATH, `${content.trimEnd()}\n`, { encoding: "utf8", mode: 0o600 });
 }
 
 function hasExplicitScheme(input: string): boolean {
@@ -1878,24 +1880,48 @@ async function importConfigFlow(ctx: CommandContext) {
 	if (!(await ctx.ui.confirm("Import providers?", details.join("\n")))) return;
 
 	const latest = loadModelsConfig();
-	latest.providers ??= {};
-	let added = 0;
-	for (const id of ids) {
-		if (Object.hasOwn(latest.providers, id)) continue;
-		const provider = additions[id];
-		if (provider.baseUrl && (!IS_OMP || provider.auth !== "none")) provider.apiKey = "dummy";
-		latest.providers[id] = provider;
-		added++;
-	}
-	if (!added) {
+	const merged = mergeBackupProviders(latest.providers ?? {}, additions, IS_OMP);
+	if (!merged.added) {
 		ctx.ui.notify("No providers added: all provider IDs already exist.", "info");
 		return;
 	}
-	saveModelsConfig(latest);
-	ctx.ui.notify(`Imported ${added} provider(s); skipped ${skipped.length + ids.length - added}.`, "info");
+	saveModelsConfig({ ...latest, providers: merged.providers });
+	ctx.ui.notify(`Imported ${merged.added} provider(s); skipped ${skipped.length + merged.skipped}.`, "info");
 }
 
 export default function customEndpointWizard(pi: ExtensionAPI) {
+	let web: Promise<WebConfigSession> | undefined;
+	function closeWeb() {
+		const session = web;
+		web = undefined;
+		void session?.then((server) => server.close(), () => {});
+	}
+	pi.on("session_shutdown", closeWeb);
+	pi.registerCommand("endpoint-custom-web", {
+		description: "Open the local browser editor (use 'stop' to close it)",
+		handler: async (args, ctx) => {
+			if (args.trim() === "stop") {
+				closeWeb();
+				ctx.ui.notify("Local configuration editor stopped.", "info");
+				return;
+			}
+			if (args.trim()) {
+				ctx.ui.notify("Use /endpoint-custom-web or /endpoint-custom-web stop.", "warning");
+				return;
+			}
+			if (!ctx.hasUI) return;
+			const starting = web ??= startWebConfig({ load: loadModelsConfig, save: saveModelsConfig, isOmp: IS_OMP, builtins: BUILTIN_PROVIDER_IDS });
+			try {
+				const session = await starting;
+				if (web === starting) ctx.ui.notify(`Open in your browser: ${session.url}`, "info");
+			} catch {
+				if (web === starting) {
+					web = undefined;
+					ctx.ui.notify("Could not start the local configuration editor. Check the installed assets and loopback access.", "error");
+				}
+			}
+		},
+	});
 	pi.registerCommand("endpoint-custom", {
 		description: "Manage custom providers and configuration backups",
 		handler: async (_args, ctx) => {
