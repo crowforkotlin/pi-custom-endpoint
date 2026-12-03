@@ -2,9 +2,12 @@ import * as CodingAgent from "@mariozechner/pi-coding-agent";
 import type { ExtensionAPI } from "@mariozechner/pi-coding-agent";
 import truncateToWidth from "cli-truncate";
 import { execSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { closeSync, constants, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join, resolve } from "node:path";
 import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
+import { createConfigBackup, MAX_BACKUP_BYTES, parseConfigBackup, readBackupProviders } from "./config-backup.ts";
+import type { BackupProviders } from "./config-backup.ts";
 
 type ProviderApi = "openai-completions" | "anthropic-messages";
 type ProviderStyle = "openai" | "anthropic" | "ollama";
@@ -1756,11 +1759,156 @@ async function collectModelIds(
 	}
 }
 
+// Pi's input dialog has no mask option. Keep passwords out of rendered rows on both hosts.
+function promptMaskedInput(ctx: CommandContext, title: string): Promise<string | null> {
+	return ctx.ui.custom<string | null>((tui, theme, _kb, done) => {
+		let value = "";
+		return {
+			render(width: number) {
+				return [
+					truncateToWidth(theme.fg("accent", title), width),
+					truncateToWidth(`> ${"•".repeat(Math.min(width, [...value].length))}`, width),
+					truncateToWidth(theme.fg("dim", "Enter confirm • Esc cancel"), width),
+				];
+			},
+			handleInput(data: string) {
+				const key = pickerKey(data);
+				if (key === "enter") return done(value);
+				if (key === "escape" || data === "\x03") return done(null);
+				if (key === "backspace") value = [...value].slice(0, -1).join("");
+				else {
+					const kitty = /^\x1b\[(\d+)(?:;[12](?::[12])?)?u$/.exec(data);
+					const code = kitty ? Number(kitty[1]) : undefined;
+					if (code !== undefined && (code > 0x10ffff || (code >= 57344 && code <= 63743))) return;
+					const text = key === "space" ? " " : code === undefined
+						? data.replace(/^\x1b\[200~([^]*)\x1b\[201~$/, "$1") : String.fromCodePoint(code);
+					if (/[\x00-\x1f\x7f-\x9f]/.test(text) || value.length + text.length > 4096) return;
+					value += text;
+				}
+				tui.requestRender();
+			},
+		};
+	});
+}
+
+async function promptBackupPath(ctx: CommandContext, title: string): Promise<string | null> {
+	const filename = await ctx.ui.input(title, "models-backup.json");
+	if (filename === undefined) return null;
+	const value = filename.trim() || "models-backup.json";
+	return value.startsWith("~/") || value.startsWith("~\\")
+		? resolve(homedir(), value.slice(2)) : resolve(ctx.cwd, value);
+}
+
+function readBackupFile(filename: string): string {
+	const fd = openSync(filename, constants.O_RDONLY | constants.O_NONBLOCK);
+	try {
+		const stat = fstatSync(fd);
+		if (!stat.isFile()) throw new Error("Choose a regular backup file.");
+		if (stat.size > MAX_BACKUP_BYTES) throw new Error("Backup exceeds the 8 MiB limit.");
+		const bytes = Buffer.alloc(Math.min(stat.size + 1, MAX_BACKUP_BYTES + 1));
+		let offset = 0;
+		while (offset < bytes.length) {
+			const length = readSync(fd, bytes, offset, bytes.length - offset, null);
+			if (length === 0) break;
+			offset += length;
+		}
+		if (offset !== stat.size) throw new Error("The backup changed while being read. Try again.");
+		return bytes.toString("utf8", 0, offset);
+	} finally {
+		closeSync(fd);
+	}
+}
+
+async function exportConfigFlow(ctx: CommandContext) {
+	const config = loadModelsConfig();
+	if (!Object.keys(config.providers ?? {}).length) {
+		ctx.ui.notify("There are no configured providers to export.", "warning");
+		return;
+	}
+	const filename = await promptBackupPath(ctx, "Export to a new backup file (blank = models-backup.json)");
+	if (filename === null) return;
+	const protection = await selectOne(ctx, "Backup protection", ["No password", "Encrypt with a password"]);
+	if (protection === null) return;
+	let password: string | undefined;
+	if (protection === "Encrypt with a password") {
+		const proposed = await promptMaskedInput(ctx, "Backup password");
+		if (proposed === null) return;
+		if (!proposed.trim()) throw new Error("The password must not be blank.");
+		const confirmation = await promptMaskedInput(ctx, "Confirm backup password");
+		if (confirmation === null) return;
+		if (proposed !== confirmation) throw new Error("Passwords do not match. No backup was written.");
+		password = proposed;
+	}
+	const backup = createConfigBackup(config.providers, password);
+	writeFileSync(filename, backup, { encoding: "utf8", flag: "wx", mode: 0o600 });
+	ctx.ui.notify(`Exported a backup to ${filename}. No API keys or headers were exported.`, "info");
+}
+
+async function importConfigFlow(ctx: CommandContext) {
+	const filename = await promptBackupPath(ctx, "Import backup file (blank = models-backup.json)");
+	if (filename === null) return;
+	const backup = parseConfigBackup(readBackupFile(filename));
+	let password: string | undefined;
+	if ("encryption" in backup) {
+		const input = await promptMaskedInput(ctx, "Backup password");
+		if (input === null) return;
+		password = input;
+	}
+	const imported = readBackupProviders(backup, password);
+	const current = loadModelsConfig().providers ?? {};
+	const additions: BackupProviders = Object.create(null);
+	const skipped: string[] = [];
+	for (const [id, provider] of Object.entries(imported)) {
+		if (Object.hasOwn(current, id)) skipped.push(id);
+		else additions[id] = provider;
+	}
+	const ids = Object.keys(additions);
+	if (!ids.length) {
+		ctx.ui.notify(skipped.length ? "No providers added: all provider IDs already exist." : "The backup contains no providers.", "info");
+		return;
+	}
+	const reserved = ids.filter((id) => BUILTIN_PROVIDER_IDS.has(id));
+	const details = [
+		"Add these providers?",
+		...ids.map((id) => `- ${id}${additions[id].baseUrl ? ` — ${additions[id].baseUrl}` : ""}`),
+		...(skipped.length ? [`Skip existing providers: ${skipped.join(", ")}.`] : []),
+		...(reserved.length ? [`These IDs can override built-in providers: ${reserved.join(", ")}.`] : []),
+		"API keys and headers are not restored. Add credentials to the active models config if required.",
+	];
+	if (!(await ctx.ui.confirm("Import providers?", details.join("\n")))) return;
+
+	const latest = loadModelsConfig();
+	latest.providers ??= {};
+	let added = 0;
+	for (const id of ids) {
+		if (Object.hasOwn(latest.providers, id)) continue;
+		const provider = additions[id];
+		if (provider.baseUrl && (!IS_OMP || provider.auth !== "none")) provider.apiKey = "dummy";
+		latest.providers[id] = provider;
+		added++;
+	}
+	if (!added) {
+		ctx.ui.notify("No providers added: all provider IDs already exist.", "info");
+		return;
+	}
+	saveModelsConfig(latest);
+	ctx.ui.notify(`Imported ${added} provider(s); skipped ${skipped.length + ids.length - added}.`, "info");
+}
+
 export default function customEndpointWizard(pi: ExtensionAPI) {
 	pi.registerCommand("endpoint-custom", {
-		description: "Wizard for adding, editing, or deleting custom providers in models configuration",
+		description: "Manage custom providers and configuration backups",
 		handler: async (_args, ctx) => {
-			const action = await selectOne(ctx, "Custom Endpoints", ["Add provider", "Edit provider", "Delete provider"]);
+			const action = await selectOne(ctx, "Custom Endpoints", ["Add provider", "Edit provider", "Delete provider", "Export configuration", "Import configuration"]);
+			if (action === "Export configuration" || action === "Import configuration") {
+				try {
+					if (action === "Export configuration") await exportConfigFlow(ctx);
+					else await importConfigFlow(ctx);
+				} catch (error) {
+					ctx.ui.notify(error instanceof Error ? error.message : String(error), "error");
+				}
+				return;
+			}
 			if (!action) return;
 			if (action === "Edit provider") {
 				await editProviderFlow(ctx);

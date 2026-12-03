@@ -31,7 +31,10 @@ def stage_plugin(root, npm):
            "npm_config_globalconfig": str(npm_home / "global.npmrc")}
     subprocess.run([npm, "install", "--ignore-scripts", "--no-audit", "--no-fund", "--no-package-lock",
                     "--registry=https://registry.npmjs.org"], cwd=plugin, env=env, check=True, timeout=120)
-    return Path(shutil.copyfile(repo / "index.ts", plugin / "index.ts"))
+    for filename in manifest["files"]:
+        if filename.endswith(".ts"):
+            shutil.copyfile(repo / filename, plugin / filename)
+    return plugin / "index.ts"
 
 
 def check_release(root, curl, bwrap, extension, version, expected_sha256):

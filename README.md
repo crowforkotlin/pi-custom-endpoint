@@ -120,6 +120,7 @@ The wizard can:
 1. Add a provider
 2. Edit a provider
 3. Delete a provider
+4. Export or import a configuration backup
 
 ### Add a provider
 
@@ -156,6 +157,19 @@ overrides) are preserved.
 ### Delete a provider
 
 Lists configured providers and removes the selected one after confirmation.
+
+### Export or import configuration
+
+- **Export configuration** writes a new `models-backup.json` in the current directory by default. Choose **No password** for readable JSON, or **Encrypt with a password** to protect the settings with AES-256-GCM and a key derived with scrypt. Password prompts are masked. Existing files are never overwritten.
+- **Import configuration** reads a backup made by this wizard. It asks for a password only for encrypted backups and rejects a wrong password or damaged encrypted file before writing settings. Review the provider IDs and provider-level Base URLs before confirming. Existing providers with the same ID are skipped.
+
+The backup includes supported provider and model settings such as API protocols, Base URLs, model IDs, token limits, and thinking options. It is not a copy of the entire models file. API keys (including `$ENV` and `!command` references), OAuth settings, HTTP headers, and unsupported fields are not transferred. Reconfigure authentication after import if your endpoint needs it. Base URLs containing user information, query strings, or fragments are rejected; do not export URLs with secrets embedded in the path. Only import backups from sources you trust.
+
+Run the backup format tests with Node.js 22.18 or newer:
+
+```bash
+node --test tests/config-backup.test.mjs
+```
 
 ## How reasoning maps to Pi and OMP
 
