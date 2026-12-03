@@ -9,7 +9,7 @@ import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
 import { createConfigBackup, MAX_BACKUP_BYTES, mergeBackupProviders, parseConfigBackup, readBackupProviders } from "./config-backup.ts";
 import type { BackupProviders } from "./config-backup.ts";
 import { startWebConfig } from "./web-config.ts";
-import type { WebConfigSession } from "./web-config.ts";
+import type { DisplayPreferences, WebConfigSession } from "./web-config.ts";
 
 const PI_APIS = ["openai-completions", "openai-responses", "anthropic-messages"] as const;
 const OMP_APIS = [
@@ -62,6 +62,17 @@ const MODELS_JSON_PATH = (IS_OMP ? ["models.yml", "models.yaml", "models.json"] 
 	.map((name) => join(AGENT_DIR, name))
 	.find(existsSync) ?? join(AGENT_DIR, IS_OMP ? "models.yml" : "models.json");
 const IS_YAML_CONFIG = /\.ya?ml$/i.test(MODELS_JSON_PATH);
+const DISPLAY_PREFERENCES_PATH = join(AGENT_DIR, "pi-custom-endpoint-web.json");
+
+function loadDisplayPreferences(): unknown {
+	try { return JSON.parse(readFileSync(DISPLAY_PREFERENCES_PATH, "utf8")); }
+	catch { return undefined; }
+}
+
+function saveDisplayPreferences(preferences: DisplayPreferences) {
+	ensureConfigDir();
+	writeFileSync(DISPLAY_PREFERENCES_PATH, `${JSON.stringify(preferences)}\n`, { encoding: "utf8", mode: 0o600 });
+}
 const BUILTIN_PROVIDER_IDS = new Set([
 	"anthropic",
 	"openai",
@@ -2056,7 +2067,11 @@ export default function customEndpointWizard(pi: ExtensionAPI) {
 				return;
 			}
 			if (!ctx.hasUI) return;
-			const starting = web ??= startWebConfig({ load: loadModelsConfig, save: saveModelsConfig, isOmp: IS_OMP, builtins: BUILTIN_PROVIDER_IDS });
+			const starting = web ??= startWebConfig({
+				load: loadModelsConfig, save: saveModelsConfig,
+				loadPreferences: loadDisplayPreferences, savePreferences: saveDisplayPreferences,
+				isOmp: IS_OMP, builtins: BUILTIN_PROVIDER_IDS,
+			});
 			try {
 				const session = await starting;
 				if (web === starting) ctx.ui.notify(`Open in your browser: ${session.url}`, "info");

@@ -2,6 +2,14 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { createConfigBackup } from "../config-backup.ts";
 import { startWebConfig } from "../web-config.ts";
+import { systemLanguage } from "../web/i18n.js";
+
+test("choose the first supported browser language, falling back to English", () => {
+	assert.equal(systemLanguage(["zh-TW", "en-US"]), "zh");
+	assert.equal(systemLanguage(["ja-JP", "zh-CN"]), "zh");
+	assert.equal(systemLanguage(["en-GB", "zh-CN"]), "en");
+	assert.equal(systemLanguage(["de-DE"]), "en");
+});
 
 const fixtureProvider = {
 	api: "openai-completions",
@@ -13,10 +21,13 @@ const fixtureProvider = {
 
 async function editor(t) {
 	let config = { providers: { gateway: structuredClone(fixtureProvider) } };
+	let preferences;
 	const server = await startWebConfig({
 		isOmp: true, builtins: new Set(["openai"]),
 		load: () => structuredClone(config),
 		save: (next) => { config = next; },
+		loadPreferences: () => preferences,
+		savePreferences: (next) => { preferences = next; },
 	});
 	t.after(server.close);
 	const url = new URL(server.url);
@@ -46,7 +57,7 @@ test("serve bundled assets and restrict configuration access to the local sessio
 	const page = await get("/", {});
 	assert.match(page.headers.get("content-security-policy"), /frame-ancestors 'none'/);
 	assert.match(await expectStatus(page, 200), /Custom Endpoints/);
-	for (const [path, contentType] of [["/styles.css", /text\/css/], ["/app.js", /text\/javascript/]]) {
+	for (const [path, contentType] of [["/styles.css", /text\/css/], ["/app.js", /text\/javascript/], ["/i18n.js", /text\/javascript/]]) {
 		const asset = await get(path, {});
 		assert.match(asset.headers.get("content-type"), contentType);
 		assert.ok(await expectStatus(asset, 200));
@@ -60,6 +71,18 @@ test("serve bundled assets and restrict configuration access to the local sessio
 	const { providers } = JSON.parse(text);
 	assert.equal(providers[0].hasKey, true);
 	assert.equal(providers[0].models[0].id, "group/example");
+});
+
+test("store only supported display preferences without changing model settings", async (t) => {
+	const session = await editor(t);
+	const { revision } = await json(await session.get("/api/state"));
+	assert.deepEqual(await json(await session.get("/api/preferences")), { language: "system", appearance: "system" });
+	await expectStatus(await session.get("/api/preferences", {}), 401);
+	await expectStatus(await session.post("/api/preferences", { language: "zh", appearance: "other" }), 400);
+	const preference = { language: "zh", appearance: "dark" };
+	assert.deepEqual(await json(await session.post("/api/preferences", { ...preference, extra: "not stored" })), preference);
+	assert.deepEqual(await json(await session.get("/api/preferences")), preference);
+	assert.equal((await json(await session.get("/api/state"))).revision, revision);
 });
 
 test("save model settings without replacing unrelated settings and reject stale saves", async (t) => {

@@ -174,7 +174,8 @@ node --test tests/config-backup.test.mjs
 Run `/endpoint-custom-web` in an interactive Pi or OMP session and open the printed link in a browser on the same machine. Keep that link private: it contains the session token. The editor listens only on `127.0.0.1` at a temporary port. Run `/endpoint-custom-web stop` to close it; ending the agent session also stops it.
 
 - **Providers**: search, add or delete providers and models; edit provider defaults, model overrides, token limits, image input, and OMP thinking levels. The editor never returns saved API keys or HTTP headers. A blank key field keeps the current key unless you explicitly clear it.
-- **Backups**: download JSON with or without password protection; preview and confirm imports. Both editors use the same backup format and skip existing provider IDs.
+- **Backups**: download JSON with or without password protection; choose or drop a JSON file to preview an import. Both editors use the same backup format and skip existing provider IDs.
+- **Display preferences**: English and Simplified Chinese follow the browser's preferred languages by default. Light and dark colors follow the system by default. Explicit choices in the header are saved in `pi-custom-endpoint-web.json` inside the active agent directory, so they persist when the editor opens on a new port. These preferences are not part of models configuration backups.
 
 The browser and terminal menus use the same models file. If it changes while the browser form is open, reload the settings before saving. The browser does not probe upstream model endpoints; continue to use `/endpoint-custom` for discovery. The UI has no external assets and respects the system's reduced-motion preference.
 
