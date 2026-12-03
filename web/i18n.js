@@ -1,6 +1,5 @@
 const zh = {
   "Custom Endpoints": "自定义端点",
-  "LOCAL CONFIGURATION": "本地配置",
   "Connecting": "正在连接",
   "Disconnected": "连接已断开",
   "Cannot reach the editor. Open the current link from /endpoint-custom-web.": "无法连接编辑器。请打开 /endpoint-custom-web 当前打印的链接。",
