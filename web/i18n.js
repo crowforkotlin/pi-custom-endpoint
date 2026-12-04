@@ -159,7 +159,6 @@ const zh = {
   "Fetched models": "已获取的模型",
   "Toggle the model list": "显示或隐藏模型列表",
   "Fetching models…": "正在获取模型…",
-  "No matching models.": "没有匹配的模型。",
   "Showing the first {count} matches.": "仅显示前 {count} 个匹配结果。",
   "The endpoint returned no models.": "端点没有返回任何模型。",
   "Fetched {count} model.": "已获取 {count} 个模型。",
