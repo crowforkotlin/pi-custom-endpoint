@@ -180,7 +180,6 @@ button:disabled { cursor: default; opacity: .55; }
 .actions { display: flex; gap: .5rem; flex-wrap: wrap; align-items: center; justify-content: flex-end; margin-top: 1rem; }
 .heading .actions { margin: 0; }
 .model-list { display: grid; gap: .5rem; margin-top: .9rem; }
-.detect { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; margin-top: 1rem; }
 .combo { position: relative; min-width: 0; }
 .combo > input[role="combobox"] { padding-right: 2.15rem; }
 .combo-caret { position: absolute; top: 50%; right: .75rem; display: grid; color: var(--muted); transform: translateY(-50%); pointer-events: none; }
