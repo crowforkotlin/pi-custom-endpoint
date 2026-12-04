@@ -729,11 +729,19 @@ function settingsPage() {
   const grid = node("div", "grid");
   const port = textInput(display.port || "", { type: "number", min: "0", max: "65535", step: "1", placeholder: msg("Random") });
   const tokenRequired = textInput("", { type: "checkbox", checked: display.tokenRequired });
+  tokenRequired.classList.add("switch");
   grid.append(
     field(msg("Port"), port, msg("Leave blank or 0 for a random port. Allowed: 1024–65535. Current address: {url}", { url: location.origin }), true),
-    field(msg("Require the access token"), tokenRequired, msg("The printed link contains a private token. Turning this off lets any local program open this editor."), true),
   );
   form.append(grid);
+  const tokenRow = node("label", "setting-row");
+  const tokenCopy = node("span", "setting-copy");
+  tokenCopy.append(
+    node("b", "", msg("Require the access token")),
+    node("small", "", msg("The printed link contains a private token. Turning this off lets any local program open this editor.")),
+  );
+  tokenRow.append(tokenCopy, tokenRequired);
+  form.append(tokenRow);
   submitForm(form, msg("Save editor settings"), async () => {
     const raw = port.value.trim();
     const value = raw === "" ? 0 : Number(raw);
@@ -764,10 +772,12 @@ function modelCombo(input, { payload, pick, isTaken = () => false } = {}) {
   menu.setAttribute("role", "listbox");
   bind(menu, msg("Fetched models"), "aria-label");
   menu.hidden = true;
-  const caret = node("span", "combo-caret");
-  caret.append(icon("chevron"));
-  caret.setAttribute("aria-hidden", "true");
-  element.append(input, caret, menu);
+  const toggle = node("button", "combo-toggle");
+  toggle.type = "button";
+  toggle.setAttribute("aria-expanded", "false");
+  bind(toggle, msg("Toggle the model list"), "aria-label");
+  toggle.append(icon("chevron"));
+  element.append(input, toggle, menu);
   input.setAttribute("role", "combobox");
   input.setAttribute("aria-autocomplete", "list");
   input.setAttribute("aria-expanded", "false");
@@ -781,11 +791,11 @@ function modelCombo(input, { payload, pick, isTaken = () => false } = {}) {
   let matches = [];
   let overflow = 0;
   let active = -1;
-  let closingClick = false;
 
   function showMenu() {
     menu.hidden = false;
     input.setAttribute("aria-expanded", "true");
+    toggle.setAttribute("aria-expanded", "true");
     activeCombo = { element, contains: (target) => element.contains(target), close };
   }
 
@@ -793,6 +803,7 @@ function modelCombo(input, { payload, pick, isTaken = () => false } = {}) {
     active = -1;
     menu.hidden = true;
     input.setAttribute("aria-expanded", "false");
+    toggle.setAttribute("aria-expanded", "false");
     input.removeAttribute("aria-busy");
     input.removeAttribute("aria-activedescendant");
     if (activeCombo?.element === element) activeCombo = undefined;
@@ -929,7 +940,7 @@ function modelCombo(input, { payload, pick, isTaken = () => false } = {}) {
     if (!input.isConnected) return;
     models = found;
     loaded = true;
-    if (activeCombo?.element === element || document.activeElement === input) {
+    if (activeCombo?.element === element) {
       input.focus({ preventScroll: true });
       open();
     } else {
@@ -938,32 +949,21 @@ function modelCombo(input, { payload, pick, isTaken = () => false } = {}) {
   }
 
   input.addEventListener("input", () => {
-    if (!loaded) return;
+    if (!loaded || menu.hidden) return;
     query = input.value;
     filter();
-    showMenu();
-  });
-  input.addEventListener("focus", () => {
-    if (loading) return;
-    if (!loaded) void load();
-    else if (menu.hidden) open();
-  });
-  input.addEventListener("pointerdown", () => {
-    if (!loading && !menu.hidden) {
-      close();
-      closingClick = true;
-    } else {
-      closingClick = false;
-    }
   });
   input.addEventListener("click", () => {
-    if (closingClick) {
-      closingClick = false;
-      return;
-    }
+    if (input.value.trim()) return;
     if (loading) return;
-    if (!loaded) void load();
-    else if (menu.hidden) open();
+    if (!menu.hidden) { close(); return; }
+    if (!loaded) void load(); else open();
+  });
+  toggle.addEventListener("pointerdown", (event) => event.preventDefault());
+  toggle.addEventListener("click", () => {
+    if (!menu.hidden) { close(); return; }
+    if (loading) return;
+    if (!loaded) void load(); else open();
   });
   input.addEventListener("keydown", (event) => {
     if (event.key === "ArrowDown" || event.key === "ArrowUp") {
@@ -987,8 +987,9 @@ function modelCombo(input, { payload, pick, isTaken = () => false } = {}) {
       close();
     }
   });
-  input.addEventListener("focusout", () => {
-    if (document.activeElement !== input) close();
+  input.addEventListener("focusout", (event) => {
+    if (event.relatedTarget && element.contains(event.relatedTarget)) return;
+    close();
   });
 
   return { element };
