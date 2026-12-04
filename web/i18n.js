@@ -157,6 +157,7 @@ const zh = {
   "Invalid access setting.": "访问设置无效。",
   "Fetch models": "获取模型",
   "Fetched models": "已获取的模型",
+  "Toggle the model list": "显示或隐藏模型列表",
   "Fetching models…": "正在获取模型…",
   "No matching models.": "没有匹配的模型。",
   "Showing the first {count} matches.": "仅显示前 {count} 个匹配结果。",
