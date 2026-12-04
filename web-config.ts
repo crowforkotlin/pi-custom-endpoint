@@ -7,23 +7,38 @@ import type { BackupProviders } from "./config-backup.ts";
 
 type Fields = Record<string, unknown>;
 type Config = { providers?: Record<string, unknown> };
-export type DisplayPreferences = { language: "system" | "zh" | "en"; appearance: "system" | "light" | "dark" };
+export type WebPreferences = {
+	language: "system" | "zh" | "en";
+	appearance: "system" | "light" | "dark";
+	port: number;
+	tokenRequired: boolean;
+};
 type Options = {
 	load: () => Config;
 	save: (config: Config) => void;
 	loadPreferences: () => unknown;
-	savePreferences: (preferences: DisplayPreferences) => void;
+	savePreferences: (preferences: WebPreferences) => void;
 	isOmp: boolean;
 	builtins: ReadonlySet<string>;
 };
-export type WebConfigSession = { url: string; close: () => void };
+export type WebConfigSession = {
+	url: string;
+	close: () => void;
+	port: number;
+	preferredPort: number;
+	portFallback: boolean;
+	tokenRequired: boolean;
+};
 const HOST = "127.0.0.1";
 const MAX_BODY_BYTES = MAX_BACKUP_BYTES * 2 + 65536;
+const MAX_PROBED_MODELS = 500;
+const PROBE_TIMEOUT_MS = 12000;
 const EFFORTS = ["minimal", "low", "medium", "high", "xhigh", "max"];
 const MODES = ["effort", "budget", "google-level", "anthropic-adaptive", "anthropic-budget-effort"];
 const BASIC_APIS = ["openai-completions", "openai-responses", "anthropic-messages"];
 const OMP_APIS = [...BASIC_APIS, "openai-codex-responses", "azure-openai-responses", "bedrock-converse-stream",
 	"google-generative-ai", "google-vertex", "openrouter-decisions", "typesafe"];
+const PROBE_APIS = ["openai-completions", "openai-responses", "anthropic-messages", "google-generative-ai"];
 
 class RequestError extends Error {
 	constructor(message: string, status = 400) {
@@ -37,15 +52,45 @@ function object(value: unknown): Fields | undefined {
 	return value && typeof value === "object" && !Array.isArray(value) ? value as Fields : undefined;
 }
 
-function readDisplayPreferences(value: unknown): DisplayPreferences | undefined {
+function readPreferences(value: unknown): WebPreferences {
 	const preferences = object(value);
 	const language = preferences?.language;
 	const appearance = preferences?.appearance;
-	if ((language === "system" || language === "zh" || language === "en")
-		&& (appearance === "system" || appearance === "light" || appearance === "dark")) {
-		return { language, appearance };
+	const port = preferences?.port;
+	const tokenRequired = preferences?.tokenRequired;
+	return {
+		language: language === "zh" || language === "en" ? language : "system",
+		appearance: appearance === "light" || appearance === "dark" ? appearance : "system",
+		port: typeof port === "number" && Number.isSafeInteger(port) && (port === 0 || (port >= 1024 && port <= 65535)) ? port : 0,
+		tokenRequired: typeof tokenRequired === "boolean" ? tokenRequired : true,
+	};
+}
+
+function updatePreferences(current: WebPreferences, body: Fields): WebPreferences {
+	const next = { ...current };
+	if (Object.hasOwn(body, "language")) {
+		if (body.language !== "system" && body.language !== "zh" && body.language !== "en") throw new RequestError("Invalid display preferences.");
+		next.language = body.language;
 	}
-	return undefined;
+	if (Object.hasOwn(body, "appearance")) {
+		if (body.appearance !== "system" && body.appearance !== "light" && body.appearance !== "dark") throw new RequestError("Invalid display preferences.");
+		next.appearance = body.appearance;
+	}
+	if (Object.hasOwn(body, "port")) {
+		const port = body.port;
+		if (typeof port !== "number" || !Number.isSafeInteger(port) || (port !== 0 && (port < 1024 || port > 65535))) {
+			throw new RequestError("Enter a port between 1024 and 65535, or 0 for automatic.");
+		}
+		next.port = port;
+	}
+	if (Object.hasOwn(body, "tokenRequired")) {
+		if (typeof body.tokenRequired !== "boolean") throw new RequestError("Invalid access setting.");
+		next.tokenRequired = body.tokenRequired;
+	}
+	if (!["language", "appearance", "port", "tokenRequired"].some((key) => Object.hasOwn(body, key))) {
+		throw new RequestError("Invalid display preferences.");
+	}
+	return next;
 }
 
 function modelEntry(value: unknown): Fields {
@@ -197,6 +242,26 @@ function updateConfig(config: Config, body: Fields, options: Options, apis: stri
 	}
 	if (!existing) throw new RequestError("Provider no longer exists.", 409);
 	if (body.action === "delete-provider") { delete providers[id]; return; }
+	if (body.action === "add-models") {
+		if (!Array.isArray(body.models)) throw new RequestError("Choose the models to add.");
+		const current = Array.isArray(existing.models) ? existing.models : [];
+		const ids = new Set(current.map((item) => modelEntry(item).id));
+		const additions: Fields[] = [];
+		for (const value of body.models) {
+			const item = object(value);
+			if (!item || typeof item.id !== "string") throw new RequestError("Invalid model ID.");
+			const modelId = item.id.trim();
+			if (!modelId || ids.has(modelId)) continue;
+			if (modelId.length > 2048 || /[\x00-\x1f\x7f-\x9f]/.test(modelId)) throw new RequestError("Invalid model ID.");
+			const model: Fields = { id: modelId, input: ["text", "image"] };
+			configureModel(model, item, apis, options.isOmp);
+			ids.add(modelId);
+			additions.push(model);
+		}
+		if (!additions.length) throw new RequestError("Those models are already configured.", 409);
+		existing.models = [...current, ...additions];
+		return;
+	}
 	const models = Array.isArray(existing.models) ? existing.models : [];
 	const modelId = text(body.model, "model ID", 2048);
 	if (!modelId.trim()) throw new RequestError("Enter the model ID.");
@@ -210,11 +275,112 @@ function updateConfig(config: Config, body: Fields, options: Options, apis: stri
 	}
 	if (body.action === "save-model" && index >= 0) {
 		const model = modelEntry(models[index]);
+		if (Object.hasOwn(body, "id")) {
+			const nextId = text(body.id, "model ID", 2048).trim();
+			if (!nextId) throw new RequestError("Enter the model ID.");
+			if (nextId !== modelId) {
+				if (models.some((item, at) => at !== index && modelEntry(item).id === nextId)) {
+					throw new RequestError("The model list changed or the ID is already in use.", 409);
+				}
+				model.id = nextId;
+			}
+		}
 		configureModel(model, body, apis, options.isOmp);
 		models[index] = model;
 		return;
 	}
 	throw new RequestError("The model list changed or the ID is already in use.", 409);
+}
+
+type ProbedModel = { id: string; name?: string; contextWindow?: number; maxTokens?: number; image?: boolean; reasoning?: boolean };
+
+function positiveCount(value: unknown): number | undefined {
+	return typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : undefined;
+}
+
+function probeEndpoint(baseUrl: string, api: string): URL {
+	const url = endpoint(baseUrl);
+	const path = url.pathname.replace(/\/+$/, "").replace(/\/(?:chat\/completions|responses|completions|messages|models)$/, "");
+	// omp-ctl probes versioned bases at /models and bare hosts at /v1/models.
+	// Google Generative AI keeps its configured version segment (for example /v1beta).
+	if (api === "google-generative-ai" || path.endsWith("/v1")) return new URL(`${path}/models`, url.origin);
+	return new URL(`${path}/v1/models`, url.origin);
+}
+
+function probeKey(provider: Fields, override: unknown): string | undefined {
+	if (typeof override === "string" && override.trim()) return override.trim();
+	const stored = provider.apiKey;
+	if (typeof stored !== "string") return undefined;
+	// Environment references resolve in this process; shell references are never run from the web editor.
+	if (stored.startsWith("$")) return process.env[stored.slice(1)]?.trim() || undefined;
+	if (stored.startsWith("!")) return undefined;
+	if (stored === "dummy" || stored === "ollama") return undefined;
+	return stored || undefined;
+}
+
+function parseProbedModels(value: unknown): ProbedModel[] {
+	const body = object(value);
+	const list = Array.isArray(value) ? value : Array.isArray(body?.data) ? body.data : Array.isArray(body?.models) ? body.models : [];
+	const models: ProbedModel[] = [];
+	const seen = new Set<string>();
+	for (const value of list) {
+		const entry = object(value);
+		if (!entry) continue;
+		const raw = typeof entry.id === "string" ? entry.id : typeof entry.name === "string" ? entry.name : undefined;
+		const id = raw?.trim().replace(/^models\//, "");
+		if (!id || seen.has(id)) continue;
+		seen.add(id);
+		const model: ProbedModel = { id };
+		const name = publicText(entry.displayName) ?? publicText(entry.display_name) ?? (typeof entry.id === "string" ? publicText(entry.name) : undefined);
+		if (name?.trim() && name.trim().length <= 200) model.name = name.trim();
+		const contextWindow = positiveCount(entry.context_length) ?? positiveCount(entry.contextWindow) ?? positiveCount(entry.inputTokenLimit);
+		if (contextWindow) model.contextWindow = contextWindow;
+		const top = object(entry.top_provider);
+		const maxTokens = positiveCount(entry.max_completion_tokens) ?? positiveCount(entry.max_output_tokens)
+			?? positiveCount(entry.outputTokenLimit) ?? positiveCount(top?.max_completion_tokens);
+		if (maxTokens) model.maxTokens = maxTokens;
+		const architecture = object(entry.architecture);
+		const modalities = Array.isArray(architecture?.input_modalities) ? architecture.input_modalities : [];
+		if (modalities.length) model.image = modalities.includes("image");
+		if (typeof entry.supports_reasoning === "boolean") model.reasoning = entry.supports_reasoning;
+		else if (Array.isArray(entry.supported_parameters)) model.reasoning = entry.supported_parameters.includes("reasoning");
+		models.push(model);
+		if (models.length >= MAX_PROBED_MODELS) break;
+	}
+	return models.sort((left, right) => left.id.localeCompare(right.id));
+}
+
+async function probeModels(provider: Fields, body: Fields): Promise<ProbedModel[]> {
+	const api = typeof body.api === "string" && body.api ? text(body.api, "API protocol", 100) : typeof provider.api === "string" ? provider.api : "";
+	if (!api) throw new RequestError("Set the API protocol before fetching models.");
+	if (!PROBE_APIS.includes(api)) throw new RequestError("Model discovery is not supported for this API protocol.");
+	const baseUrl = typeof body.baseUrl === "string" && body.baseUrl.trim()
+		? text(body.baseUrl, "Base URL").trim() : typeof provider.baseUrl === "string" ? provider.baseUrl : "";
+	if (!baseUrl) throw new RequestError("Set the Base URL before fetching models.");
+	const url = probeEndpoint(baseUrl, api);
+	const key = probeKey(provider, body.apiKey);
+	const headers: Record<string, string> = { accept: "application/json", "accept-encoding": "identity" };
+	if (api === "anthropic-messages") {
+		if (key) headers["x-api-key"] = key;
+		headers["anthropic-version"] = "2023-06-01";
+	} else if (api === "google-generative-ai") {
+		if (key) headers["x-goog-api-key"] = key;
+	} else if (key) {
+		headers.authorization = `Bearer ${key}`;
+	}
+	let response: Response;
+	try {
+		response = await fetch(url, { headers, redirect: "follow", signal: AbortSignal.timeout(PROBE_TIMEOUT_MS) });
+	} catch {
+		throw new RequestError("Could not reach the endpoint's model list.", 502);
+	}
+	if (!response.ok) {
+		const detail = (await response.text().catch(() => "")).slice(0, 200).trim();
+		throw new RequestError(`The endpoint returned HTTP ${response.status}${detail ? `: ${detail}` : "."}`, 502);
+	}
+	let json: unknown;
+	try { json = await response.json(); } catch { throw new RequestError("The endpoint did not return a model list.", 502); }
+	return parseProbedModels(json);
 }
 
 async function readJson(req: IncomingMessage): Promise<Fields> {
@@ -253,8 +419,9 @@ export async function startWebConfig(options: Options): Promise<WebConfigSession
 		["/controls.js", ["text/javascript", readFileSync(new URL("./web/controls.js", import.meta.url))]],
 		["/styles.css", ["text/css", readFileSync(new URL("./web/styles.css", import.meta.url))]],
 	]);
-	const token = randomBytes(32).toString("base64url");
-	const secret = Buffer.from(`Bearer ${token}`);
+	const preferences = readPreferences(options.loadPreferences());
+	const token = preferences.tokenRequired ? randomBytes(32).toString("base64url") : undefined;
+	const secret = token ? Buffer.from(`Bearer ${token}`) : undefined;
 	const revisionKey = randomBytes(32);
 	const apis = options.isOmp ? OMP_APIS : BASIC_APIS;
 	const revision = (config: Config) => createHmac("sha256", revisionKey).update(JSON.stringify(config)).digest("hex");
@@ -277,10 +444,12 @@ export async function startWebConfig(options: Options): Promise<WebConfigSession
 				res.end(asset[1]);
 				return;
 			}
-			const auth = Buffer.from(req.headers.authorization ?? "");
-			if (auth.length !== secret.length || !timingSafeEqual(auth, secret)) throw new RequestError("Open the current link from /endpoint-custom-web.", 401);
+			if (secret) {
+				const auth = Buffer.from(req.headers.authorization ?? "");
+				if (auth.length !== secret.length || !timingSafeEqual(auth, secret)) throw new RequestError("Open the current link from /endpoint-custom-web.", 401);
+			}
 			if (req.method === "GET" && path === "/api/preferences") {
-				send(res, 200, readDisplayPreferences(options.loadPreferences()) ?? { language: "system", appearance: "system" });
+				send(res, 200, readPreferences(options.loadPreferences()));
 				return;
 			}
 			if (req.method === "GET" && path === "/api/state") {
@@ -289,19 +458,29 @@ export async function startWebConfig(options: Options): Promise<WebConfigSession
 					providers: Object.entries(config.providers ?? {}).map(([id, value]) => providerView(id, value)) });
 				return;
 			}
-			if (req.method !== "POST" || !["/api/preferences", "/api/update", "/api/export", "/api/preview", "/api/import"].includes(path)) throw new RequestError("Not found.", 404);
+			if (req.method !== "POST" || !["/api/preferences", "/api/update", "/api/export", "/api/preview", "/api/import", "/api/probe"].includes(path)) throw new RequestError("Not found.", 404);
 			if (req.headers.origin !== `http://${address}`) throw new RequestError("This request is not allowed.", 403);
 			const body = await readJson(req);
 			if (!active) throw new RequestError("The Web UI session has ended.", 403);
 			if (path === "/api/preferences") {
-				const preferences = readDisplayPreferences(body);
-				if (!preferences) throw new RequestError("Invalid display preferences.");
+				const preferences = updatePreferences(readPreferences(options.loadPreferences()), body);
 				try { options.savePreferences(preferences); }
 				catch { throw new RequestError("Could not save display preferences.", 500); }
 				send(res, 200, preferences);
 				return;
 			}
 			const config = options.load();
+			if (path === "/api/probe") {
+				const providerId = body.provider === undefined || body.provider === "" ? "" : text(body.provider, "provider ID", 120);
+				let provider: Fields = {};
+				if (providerId) {
+					const found = object((config.providers ?? {})[providerId]);
+					if (!found) throw new RequestError("Provider no longer exists.", 409);
+					provider = found;
+				}
+				send(res, 200, { models: await probeModels(provider, body) });
+				return;
+			}
 			if (path === "/api/export") {
 				const backup = backupOperation(() => createConfigBackup(config.providers ?? {}, password(body.password)));
 				res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", "Content-Disposition": "attachment; filename=models-backup.json" });
@@ -345,16 +524,32 @@ export async function startWebConfig(options: Options): Promise<WebConfigSession
 			}
 		}
 	});
-	await new Promise<void>((resolve, reject) => {
-		server.once("error", reject);
-		server.listen(0, HOST, () => { server.off("error", reject); resolve(); });
+	const listen = (port: number) => new Promise<void>((resolve, reject) => {
+		const onError = (error: Error) => { server.off("listening", onListening); reject(error); };
+		const onListening = () => { server.off("error", onError); resolve(); };
+		server.once("error", onError);
+		server.once("listening", onListening);
+		server.listen(port, HOST);
 	});
+	let portFallback = false;
+	try {
+		await listen(preferences.port);
+	} catch (error) {
+		const code = error && typeof error === "object" && "code" in error && typeof error.code === "string" ? error.code : undefined;
+		if (!preferences.port || (code !== "EADDRINUSE" && code !== "EACCES")) throw error;
+		portFallback = true;
+		await listen(0);
+	}
 	const listening = server.address();
 	if (!listening || typeof listening === "string") { server.close(); throw new Error("Could not start the local configuration server."); }
 	address = `${HOST}:${listening.port}`;
 	server.unref();
 	return {
-		url: `http://${address}/#${token}`,
+		url: token ? `http://${address}/#${token}` : `http://${address}/`,
+		port: listening.port,
+		preferredPort: preferences.port,
+		portFallback,
+		tokenRequired: preferences.tokenRequired,
 		close() {
 			if (!active) return;
 			active = false;
