@@ -48,11 +48,11 @@
   ],
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/XOVIET-GAME/pi-custom-endpoint.git"
+    "url": "git+https://github.com/crowforkotlin/pi-custom-endpoint.git"
   },
-  "homepage": "https://github.com/XOVIET-GAME/pi-custom-endpoint#readme",
+  "homepage": "https://github.com/crowforkotlin/pi-custom-endpoint#readme",
   "bugs": {
-    "url": "https://github.com/XOVIET-GAME/pi-custom-endpoint/issues"
+    "url": "https://github.com/crowforkotlin/pi-custom-endpoint/issues"
   },
   "pi": {
     "extensions": [

@@ -37,7 +37,7 @@ pi install npm:pi-custom-endpoint
 
 From GitHub:
 ```bash
-pi install https://github.com/XOVIET-GAME/pi-custom-endpoint
+pi install https://github.com/crowforkotlin/pi-custom-endpoint
 ```
 
 ### Oh My Pi (OMP)
@@ -71,7 +71,7 @@ pi install https://github.com/XOVIET-GAME/pi-custom-endpoint
 omp install pi-custom-endpoint
 
 # From GitHub:
-omp install https://github.com/XOVIET-GAME/pi-custom-endpoint
+omp install https://github.com/crowforkotlin/pi-custom-endpoint
 ```
 
 ### Update
