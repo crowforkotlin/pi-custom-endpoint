@@ -39,6 +39,7 @@
     "web-config.ts",
     "web/index.html",
     "web/styles.css",
+    "web/favicon.svg",
     "web/app.js",
     "web/i18n.js",
     "web/controls.js",

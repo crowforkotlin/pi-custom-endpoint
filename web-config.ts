@@ -418,6 +418,7 @@ export async function startWebConfig(options: Options): Promise<WebConfigSession
 		["/i18n.js", ["text/javascript", readFileSync(new URL("./web/i18n.js", import.meta.url))]],
 		["/controls.js", ["text/javascript", readFileSync(new URL("./web/controls.js", import.meta.url))]],
 		["/styles.css", ["text/css", readFileSync(new URL("./web/styles.css", import.meta.url))]],
+		["/favicon.svg", ["image/svg+xml", readFileSync(new URL("./web/favicon.svg", import.meta.url))]],
 	]);
 	const preferences = readPreferences(options.loadPreferences());
 	const token = preferences.tokenRequired ? randomBytes(32).toString("base64url") : undefined;
@@ -432,7 +433,7 @@ export async function startWebConfig(options: Options): Promise<WebConfigSession
 		res.setHeader("Cache-Control", "no-store");
 		res.setHeader("Referrer-Policy", "no-referrer");
 		res.setHeader("X-Content-Type-Options", "nosniff");
-		res.setHeader("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'");
+		res.setHeader("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'");
 		try {
 			if (!active || req.headers.host !== address || (req.headers.origin && req.headers.origin !== `http://${address}`)) {
 				throw new RequestError("This request is not allowed.", 403);
