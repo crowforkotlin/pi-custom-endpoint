@@ -34,7 +34,7 @@ pi install npm:pi-custom-endpoint
 
 From GitHub:
 ```bash
-pi install https://github.com/XOVIET-GAME/pi-custom-endpoint
+pi install https://github.com/crowforkotlin/pi-custom-endpoint
 ```
 
 ### Oh My Pi (OMP)
@@ -68,7 +68,7 @@ pi install https://github.com/XOVIET-GAME/pi-custom-endpoint
 omp install pi-custom-endpoint
 
 # From GitHub:
-omp install https://github.com/XOVIET-GAME/pi-custom-endpoint
+omp install https://github.com/crowforkotlin/pi-custom-endpoint
 ```
 
 ### Update
@@ -173,8 +173,8 @@ node --test tests/config-backup.test.mjs
 
 Run `/endpoint-custom-web` in an interactive Pi or OMP session and open the printed link in a browser on the same machine. The editor listens only on `127.0.0.1`. Run `/endpoint-custom-web stop` to close it; ending the agent session also stops it.
 
-- **Settings**: choose a fixed port (1024–65535, or automatic) and whether the printed link must contain the access token. If the saved port is already in use, the editor falls back to a random port for that session. Port and token changes apply the next time the editor starts. These settings and the display preferences below are saved in `pi-custom-endpoint-web.json` inside the active agent directory.
-- **Providers**: search, add or delete providers and models; edit provider defaults, model overrides, token limits, image input, and OMP thinking levels. Changing a model's ID in the edit form renames it, keeps its other settings, and rejects IDs already in use. The editor never returns saved API keys or HTTP headers. A blank key field keeps the current key unless you explicitly clear it.
+- **Settings**: choose a fixed port (1024–65535, or automatic) and whether the printed link must contain the access token. If the saved port is already in use, the editor falls back to a random port for that session. Port and token changes apply the next time the editor starts. Two more switches, **Save API keys** and **Save HTTP headers**, are off by default; enable them to let the editor write keys and view/edit HTTP headers. Their states are remembered and applied immediately to the running editor, and all settings are saved in `pi-custom-endpoint-web.json` inside the active agent directory.
+- **Providers**: search, add or delete providers and models; edit provider defaults, model overrides, HTTP headers, token limits, image input, and OMP thinking levels. Changing a model's ID in the edit form renames it, keeps its other settings, and rejects IDs already in use. With the saving switches off, the editor never returns saved API keys or HTTP headers, the key field is disabled, and existing keys stay unchanged; enable the switches in Settings to edit them. A blank key field keeps the current key unless you explicitly clear it.
 - **Model discovery**: use the chooser button at the right of a model ID field to open or close the endpoint's model list (the result is cached per form); clicking an empty model ID field also toggles it. Typing opens the list when it is closed and fuzzy-matches it against model IDs and display names on every keystroke (case-insensitive; characters may be non-contiguous, so `gpt4o` matches `gpt-4o-mini` and `q3c` matches `qwen3-coder`, and space-separated terms must all match). The list hides while nothing matches and reappears when a match does, and Escape or an outside click closes it. Already configured IDs are marked and cannot be selected, probe failures are shown inside the list so an ID can still be typed, and choosing an entry fills the ID plus the context window, output limit, image input, and reasoning support when the endpoint reports them. The probe requests `{baseUrl}/models` when the Base URL already ends in `/v1`, otherwise `{baseUrl}/v1/models` (Google Generative AI keeps its configured version path); it uses the provider's saved key. **Fetch models** on a provider still bulk-adds several models at once. Discovery supports OpenAI-compatible, Anthropic, and Google Generative AI endpoints; other protocols need manual entry. `$ENV` keys are resolved, but `!command` keys are never executed from the browser.
 - **Backups**: download JSON with or without password protection; choose or drop a JSON file to preview an import. Both editors use the same backup format and skip existing provider IDs.
 - **Display preferences**: use the language and appearance icons next to the connection badge. English and Simplified Chinese follow the browser's preferred languages by default. Light and dark colors follow the system by default.

@@ -88,7 +88,7 @@ test("serve bundled assets and restrict configuration access to the local sessio
 
 test("store only supported display preferences without changing model settings", async (t) => {
 	const session = await editor(t);
-	const defaults = { language: "system", appearance: "system", port: 0, tokenRequired: true };
+	const defaults = { language: "system", appearance: "system", port: 0, tokenRequired: true, saveApiKey: false, saveHeaders: false };
 	const { revision } = await json(await session.get("/api/state"));
 	assert.deepEqual(await json(await session.get("/api/preferences")), defaults);
 	await expectStatus(await session.get("/api/preferences", {}), 401);
@@ -106,9 +106,64 @@ test("save editor port and access preferences with validation", async (t) => {
 	await expectStatus(await session.post("/api/preferences", { port: "8787" }), 400);
 	await expectStatus(await session.post("/api/preferences", { tokenRequired: "yes" }), 400);
 	const saved = await json(await session.post("/api/preferences", { port: 8787, tokenRequired: false }));
-	assert.deepEqual(saved, { language: "system", appearance: "system", port: 8787, tokenRequired: false });
+	assert.deepEqual(saved, { language: "system", appearance: "system", port: 8787, tokenRequired: false, saveApiKey: false, saveHeaders: false });
 	assert.deepEqual(session.preferences, saved);
 	assert.deepEqual(await json(await session.get("/api/preferences")), saved);
+});
+
+test("gate API keys and HTTP headers behind the saved switches", async (t) => {
+	const session = await editor(t);
+	await expectStatus(await session.post("/api/preferences", { saveApiKey: "yes" }), 400);
+	await expectStatus(await session.post("/api/preferences", { saveHeaders: 1 }), 400);
+	let state = await json(await session.get("/api/state"));
+	assert.equal(state.providers[0].headers, undefined);
+	assert.equal(state.providers[0].models[0].headers, undefined);
+	assert.doesNotMatch(JSON.stringify(state), /test-only/);
+	await expectStatus(await session.post("/api/update", {
+		action: "save-provider", provider: "gateway", revision: state.revision, apiKey: "typed",
+	}), 400);
+	await expectStatus(await session.post("/api/update", {
+		action: "save-provider", provider: "gateway", revision: state.revision, headers: { "X-Test": "yes" },
+	}), 400);
+	await expectStatus(await session.post("/api/update", {
+		action: "save-model", provider: "gateway", model: "group/example", revision: state.revision, headers: { "X-Model": "yes" },
+	}), 400);
+
+	const saved = await json(await session.post("/api/preferences", { saveApiKey: true, saveHeaders: true }));
+	assert.equal(saved.saveApiKey, true);
+	assert.equal(saved.saveHeaders, true);
+	state = await json(await session.get("/api/state"));
+	assert.deepEqual(state.providers[0].headers, fixtureProvider.headers);
+	assert.deepEqual(state.providers[0].models[0].headers, fixtureProvider.models[0].headers);
+	assert.equal(state.providers[0].apiKey, undefined);
+	assert.equal(state.providers[0].models[0].apiKey, undefined);
+
+	await json(await session.post("/api/update", {
+		action: "save-provider", provider: "gateway", revision: state.revision,
+		apiKey: "new-provider-key", headers: { "X-Test": "yes" },
+	}));
+	assert.equal(session.config.providers.gateway.apiKey, "new-provider-key");
+	assert.deepEqual(session.config.providers.gateway.headers, { "X-Test": "yes" });
+
+	state = await json(await session.get("/api/state"));
+	await json(await session.post("/api/update", {
+		action: "save-model", provider: "gateway", model: "group/example", revision: state.revision,
+		headers: { "X-Model": "yes" },
+	}));
+	assert.deepEqual(session.config.providers.gateway.models[0].headers, { "X-Model": "yes" });
+
+	for (const headers of ["nope", [], { "Bad Header": "x" }, { "X-Test": 1 }, { "X-Test": "a\nb" }]) {
+		state = await json(await session.get("/api/state"));
+		await expectStatus(await session.post("/api/update", {
+			action: "save-provider", provider: "gateway", revision: state.revision, headers,
+		}), 400);
+	}
+
+	state = await json(await session.get("/api/state"));
+	await json(await session.post("/api/update", {
+		action: "save-provider", provider: "gateway", revision: state.revision, headers: null,
+	}));
+	assert.equal(session.config.providers.gateway.headers, undefined);
 });
 
 test("listen on the configured port and fall back when it is busy", async (t) => {

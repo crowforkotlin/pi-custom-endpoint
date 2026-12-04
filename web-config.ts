@@ -12,6 +12,8 @@ export type WebPreferences = {
 	appearance: "system" | "light" | "dark";
 	port: number;
 	tokenRequired: boolean;
+	saveApiKey: boolean;
+	saveHeaders: boolean;
 };
 type Options = {
 	load: () => Config;
@@ -58,11 +60,15 @@ function readPreferences(value: unknown): WebPreferences {
 	const appearance = preferences?.appearance;
 	const port = preferences?.port;
 	const tokenRequired = preferences?.tokenRequired;
+	const saveApiKey = preferences?.saveApiKey;
+	const saveHeaders = preferences?.saveHeaders;
 	return {
 		language: language === "zh" || language === "en" ? language : "system",
 		appearance: appearance === "light" || appearance === "dark" ? appearance : "system",
 		port: typeof port === "number" && Number.isSafeInteger(port) && (port === 0 || (port >= 1024 && port <= 65535)) ? port : 0,
 		tokenRequired: typeof tokenRequired === "boolean" ? tokenRequired : true,
+		saveApiKey: typeof saveApiKey === "boolean" ? saveApiKey : false,
+		saveHeaders: typeof saveHeaders === "boolean" ? saveHeaders : false,
 	};
 }
 
@@ -87,7 +93,15 @@ function updatePreferences(current: WebPreferences, body: Fields): WebPreference
 		if (typeof body.tokenRequired !== "boolean") throw new RequestError("Invalid access setting.");
 		next.tokenRequired = body.tokenRequired;
 	}
-	if (!["language", "appearance", "port", "tokenRequired"].some((key) => Object.hasOwn(body, key))) {
+	if (Object.hasOwn(body, "saveApiKey")) {
+		if (typeof body.saveApiKey !== "boolean") throw new RequestError("Invalid API key saving setting.");
+		next.saveApiKey = body.saveApiKey;
+	}
+	if (Object.hasOwn(body, "saveHeaders")) {
+		if (typeof body.saveHeaders !== "boolean") throw new RequestError("Invalid HTTP header saving setting.");
+		next.saveHeaders = body.saveHeaders;
+	}
+	if (!["language", "appearance", "port", "tokenRequired", "saveApiKey", "saveHeaders"].some((key) => Object.hasOwn(body, key))) {
 		throw new RequestError("Invalid display preferences.");
 	}
 	return next;
@@ -101,12 +115,13 @@ function publicText(value: unknown): string | undefined {
 	return typeof value === "string" ? value : undefined;
 }
 
-function publicModel(value: unknown) {
+function publicModel(value: unknown, showHeaders: boolean) {
 	const model = modelEntry(value);
 	const thinking = object(model.thinking);
 	return {
 		id: publicText(model.id), name: publicText(model.name), api: publicText(model.api),
 		baseUrl: publicUrl(model.baseUrl),
+		headers: showHeaders ? object(model.headers) : undefined,
 		reasoning: typeof model.reasoning === "boolean" ? model.reasoning : undefined,
 		contextWindow: typeof model.contextWindow === "number" ? model.contextWindow : undefined,
 		maxTokens: typeof model.maxTokens === "number" ? model.maxTokens : undefined,
@@ -132,14 +147,15 @@ function publicUrl(value: unknown): string | undefined {
 	try { endpoint(value); return value; } catch { return undefined; }
 }
 
-function providerView(id: string, value: unknown) {
+function providerView(id: string, value: unknown, showHeaders: boolean) {
 	const provider = object(value) ?? {};
 	return {
 		id,
 		api: publicText(provider.api),
 		baseUrl: publicUrl(provider.baseUrl),
 		hasKey: typeof provider.apiKey === "string" && !!provider.apiKey && provider.apiKey !== "dummy" && provider.apiKey !== "ollama",
-		models: Array.isArray(provider.models) ? provider.models.map(publicModel).filter((model) => model.id !== undefined) : [],
+		headers: showHeaders ? object(provider.headers) : undefined,
+		models: Array.isArray(provider.models) ? provider.models.map((model) => publicModel(model, showHeaders)).filter((model) => model.id !== undefined) : [],
 	};
 }
 
@@ -157,6 +173,23 @@ function password(value: unknown): string | undefined {
 	return result;
 }
 
+const HEADER_NAME = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+
+function configureHeaders(entry: Fields, value: unknown) {
+	if (value === null) { delete entry.headers; return; }
+	const headers = object(value);
+	if (!headers) throw new RequestError("HTTP headers must be a JSON object.");
+	const next: Fields = {};
+	for (const [name, header] of Object.entries(headers)) {
+		if (!HEADER_NAME.test(name)) throw new RequestError("Invalid HTTP header name.");
+		if (typeof header !== "string" || /[\r\n\x00]/.test(header)) throw new RequestError("Invalid HTTP header value.");
+		next[name] = header;
+	}
+	if (JSON.stringify(next).length > 16384) throw new RequestError("HTTP headers are too large.");
+	if (Object.keys(next).length) entry.headers = next;
+	else delete entry.headers;
+}
+
 function configureEndpoint(entry: Fields, body: Fields, apis: string[], model: boolean) {
 	if (Object.hasOwn(body, "api")) {
 		const api = text(body.api, "API protocol", 100).trim();
@@ -171,8 +204,12 @@ function configureEndpoint(entry: Fields, body: Fields, apis: string[], model: b
 	}
 }
 
-function configureModel(model: Fields, body: Fields, apis: string[], isOmp: boolean) {
+function configureModel(model: Fields, body: Fields, apis: string[], isOmp: boolean, saveHeaders: boolean) {
 	configureEndpoint(model, body, apis, true);
+	if (Object.hasOwn(body, "headers")) {
+		if (!saveHeaders) throw new RequestError("Enable HTTP header saving in Settings first.");
+		configureHeaders(model, body.headers);
+	}
 	if (Object.hasOwn(body, "name")) {
 		const name = text(body.name, "display name", 200).trim();
 		if (name) model.name = name;
@@ -214,7 +251,7 @@ function configureModel(model: Fields, body: Fields, apis: string[], isOmp: bool
 	delete model.thinkingLevelMap;
 }
 
-function updateConfig(config: Config, body: Fields, options: Options, apis: string[]) {
+function updateConfig(config: Config, body: Fields, options: Options, apis: string[], preferences: WebPreferences) {
 	const providers = config.providers ??= {};
 	const id = text(body.provider, "provider ID", 120);
 	if (!id || Object.hasOwn(Object.prototype, id)) throw new RequestError("Invalid provider ID.");
@@ -233,9 +270,14 @@ function updateConfig(config: Config, body: Fields, options: Options, apis: stri
 			provider.models = [{ id: modelId, input: ["text", "image"] }];
 		}
 		if (Object.hasOwn(body, "apiKey")) {
+			if (!preferences.saveApiKey) throw new RequestError("Enable API key saving in Settings first.");
 			const key = text(body.apiKey, "API key", 8192).trim();
 			if (/^[!$]/.test(key)) throw new RequestError("Set command or environment key references outside the Web UI.");
 			provider.apiKey = key || "dummy";
+		}
+		if (Object.hasOwn(body, "headers")) {
+			if (!preferences.saveHeaders) throw new RequestError("Enable HTTP header saving in Settings first.");
+			configureHeaders(provider, body.headers);
 		}
 		providers[id] = provider;
 		return;
@@ -254,7 +296,7 @@ function updateConfig(config: Config, body: Fields, options: Options, apis: stri
 			if (!modelId || ids.has(modelId)) continue;
 			if (modelId.length > 2048 || /[\x00-\x1f\x7f-\x9f]/.test(modelId)) throw new RequestError("Invalid model ID.");
 			const model: Fields = { id: modelId, input: ["text", "image"] };
-			configureModel(model, item, apis, options.isOmp);
+			configureModel(model, item, apis, options.isOmp, preferences.saveHeaders);
 			ids.add(modelId);
 			additions.push(model);
 		}
@@ -269,7 +311,7 @@ function updateConfig(config: Config, body: Fields, options: Options, apis: stri
 	if (body.action === "delete-model" && index >= 0) { models.splice(index, 1); return; }
 	if (body.action === "add-model" && index < 0) {
 		const model = { id: modelId, input: ["text", "image"] };
-		configureModel(model, body, apis, options.isOmp);
+		configureModel(model, body, apis, options.isOmp, preferences.saveHeaders);
 		existing.models = [...models, model];
 		return;
 	}
@@ -285,7 +327,7 @@ function updateConfig(config: Config, body: Fields, options: Options, apis: stri
 				model.id = nextId;
 			}
 		}
-		configureModel(model, body, apis, options.isOmp);
+		configureModel(model, body, apis, options.isOmp, preferences.saveHeaders);
 		models[index] = model;
 		return;
 	}
@@ -455,8 +497,9 @@ export async function startWebConfig(options: Options): Promise<WebConfigSession
 			}
 			if (req.method === "GET" && path === "/api/state") {
 				const config = options.load();
+				const current = readPreferences(options.loadPreferences());
 				send(res, 200, { revision: revision(config), isOmp: options.isOmp, apis, modes: MODES, efforts: EFFORTS, builtins: [...options.builtins],
-					providers: Object.entries(config.providers ?? {}).map(([id, value]) => providerView(id, value)) });
+					providers: Object.entries(config.providers ?? {}).map(([id, value]) => providerView(id, value, current.saveHeaders)) });
 				return;
 			}
 			if (req.method !== "POST" || !["/api/preferences", "/api/update", "/api/export", "/api/preview", "/api/import", "/api/probe"].includes(path)) throw new RequestError("Not found.", 404);
@@ -514,7 +557,7 @@ export async function startWebConfig(options: Options): Promise<WebConfigSession
 				return;
 			}
 			if (body.revision !== revision(config)) throw new RequestError("The configuration changed. Reload the page data before saving.", 409);
-			updateConfig(config, body, options, apis);
+			updateConfig(config, body, options, apis, readPreferences(options.loadPreferences()));
 			options.save(config);
 			send(res, 200, { ok: true });
 		} catch (error) {

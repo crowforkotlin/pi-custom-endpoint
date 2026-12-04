@@ -170,6 +170,28 @@ function textInput(value, attributes = {}) {
   return input;
 }
 
+function textArea(value, placeholder, rows = 4) {
+  const area = node("textarea");
+  area.value = value ?? "";
+  area.rows = rows;
+  area.spellcheck = false;
+  area.autocomplete = "off";
+  if (placeholder !== undefined) bind(area, placeholder, "placeholder");
+  return area;
+}
+
+function parseHeadersText(value) {
+  const source = value.trim();
+  if (!source) return null;
+  let parsed;
+  try { parsed = JSON.parse(source); } catch { throw new Error("HTTP headers must be valid JSON."); }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("HTTP headers must be a JSON object.");
+  for (const header of Object.values(parsed)) {
+    if (typeof header !== "string") throw new Error("HTTP headers must map names to string values.");
+  }
+  return parsed;
+}
+
 function choiceField(label, control) {
   const wrapper = node("div", "field");
   wrapper.append(node("span", "", label), control.element);
@@ -340,15 +362,24 @@ function providerForm(provider) {
   const first = textInput("", { placeholder: msg("model-id or group/my-route"), required: true, maxLength: 2048 });
   const api = choiceControl(provider?.api, apiOptions(provider?.api, msg("Select a protocol")), { label: msg("API protocol") });
   const url = textInput(provider?.baseUrl, { type: "url", placeholder: "https://api.example.com/v1", required: adding, maxLength: 2048 });
-  const secret = textInput("", { type: "password", autocomplete: "new-password", maxLength: 8192 });
+  const allowKey = display.saveApiKey;
+  const allowHeaders = display.saveHeaders;
+  const secret = textInput("", { type: "password", autocomplete: "new-password", maxLength: 8192, disabled: !allowKey });
   const clearKey = textInput("", { type: "checkbox" });
+  const headers = allowHeaders
+    ? textArea(provider?.headers ? JSON.stringify(provider.headers, null, 2) : "", '{ "X-Custom-Header": "value" }')
+    : undefined;
   const combo = adding ? modelCombo(first, {
     payload: () => ({ api: api.value || undefined, baseUrl: url.value.trim() || undefined, apiKey: secret.value || undefined }),
   }) : undefined;
   if (adding) grid.append(field(msg("Provider ID"), id), field(msg("First model ID"), combo.element));
   grid.append(choiceField(msg("API protocol"), api), field(msg("Base URL"), url));
-  grid.append(field(msg("API key"), secret, provider?.hasKey ? msg("A key is set. Leave blank to keep it.") : msg("Optional. Leave blank for a keyless endpoint.")));
-  if (provider?.hasKey) grid.append(field(msg("Clear the saved API key"), clearKey));
+  const keyHint = allowKey
+    ? provider?.hasKey ? msg("A key is set. Leave blank to keep it.") : msg("Optional. Leave blank for a keyless endpoint.")
+    : provider?.hasKey ? msg("A key is set. Enable Save API keys in Settings to change it.") : msg("Enable Save API keys in Settings to set a key.");
+  grid.append(field(msg("API key"), secret, keyHint));
+  if (provider?.hasKey && allowKey) grid.append(field(msg("Clear the saved API key"), clearKey));
+  if (headers) grid.append(field(msg("HTTP headers"), headers, msg("JSON object of header names to values. Leave empty for none."), true));
   form.append(grid);
   submitForm(form, adding ? msg("Add provider") : msg("Save provider"), async () => {
     const providerId = adding ? id.value.trim() : provider.id;
@@ -366,8 +397,14 @@ function providerForm(provider) {
     }
     changed(data, "api", api.value, provider?.api ?? "");
     changed(data, "baseUrl", url.value.trim(), provider?.baseUrl ?? "");
-    if (clearKey.checked && secret.value) throw new Error("Enter a replacement key or select Clear, not both.");
-    if (clearKey.checked || secret.value) data.apiKey = clearKey.checked ? "" : secret.value;
+    if (allowKey) {
+      if (clearKey.checked && secret.value) throw new Error("Enter a replacement key or select Clear, not both.");
+      if (clearKey.checked || secret.value) data.apiKey = clearKey.checked ? "" : secret.value;
+    }
+    if (headers) {
+      const next = parseHeadersText(headers.value);
+      if (JSON.stringify(next) !== JSON.stringify(provider?.headers ?? null)) data.headers = next;
+    }
     if (!adding && Object.keys(data).length === 2) { notify("No provider changes to save."); return; }
     await update(data, adding ? "Provider added." : "Provider saved.", () => {
       selected = providerId;
@@ -541,19 +578,22 @@ function modelPage(provider, model) {
   const form = node("form");
   const grid = node("div", "grid");
   const id = textInput(model?.id, { placeholder: msg("model-id or group/my-route"), maxLength: 2048, required: true });
-  const display = textInput(model?.name, { placeholder: msg("Optional"), maxLength: 200 });
+  const displayName = textInput(model?.name, { placeholder: msg("Optional"), maxLength: 200 });
   const api = choiceControl(model?.api, apiOptions(model?.api, msg("Inherit provider protocol")), { label: msg("API protocol") });
   const url = textInput(model?.baseUrl, { type: "url", placeholder: msg("Inherit provider URL"), maxLength: 2048 });
   const contextWindow = textInput(model?.contextWindow, { type: "number", step: "1", min: "1", placeholder: msg("Default") });
   const maxTokens = textInput(model?.maxTokens, { type: "number", step: "1", min: "1", placeholder: msg("Default") });
   const initialImage = model ? model.image === true : true;
   const image = textInput("", { type: "checkbox", checked: initialImage });
+  const headers = display.saveHeaders
+    ? textArea(model?.headers ? JSON.stringify(model.headers, null, 2) : "", '{ "X-Custom-Header": "value" }')
+    : undefined;
   const thinking = reasoningControls(model);
   const combo = modelCombo(id, {
     payload: () => ({ provider: provider.id, api: api.value || undefined, baseUrl: url.value.trim() || undefined }),
     isTaken: (modelId) => modelId !== model?.id && provider.models.some((entry) => entry.id === modelId),
     pick: (found) => {
-      if (found.name && found.name !== found.id) display.value = found.name;
+      if (found.name && found.name !== found.id) displayName.value = found.name;
       if (found.contextWindow) contextWindow.value = String(found.contextWindow);
       if (found.maxTokens) maxTokens.value = String(found.maxTokens);
       if (typeof found.image === "boolean") image.checked = found.image;
@@ -563,9 +603,10 @@ function modelPage(provider, model) {
       }
     },
   });
-  grid.append(field(msg("Model ID"), combo.element, adding ? undefined : msg("Changing the ID renames this model.")), field(msg("Display name"), display, msg("Leave blank to show the model ID.")));
+  grid.append(field(msg("Model ID"), combo.element, adding ? undefined : msg("Changing the ID renames this model.")), field(msg("Display name"), displayName, msg("Leave blank to show the model ID.")));
   grid.append(choiceField(msg("API protocol"), api), field(msg("Base URL"), url), field(msg("Context window"), contextWindow), field(msg("Max output tokens"), maxTokens),
     choiceField(msg("Reasoning"), thinking.reasoning), field(msg("Allow image input"), image));
+  if (headers) grid.append(field(msg("HTTP headers"), headers, msg("JSON object of header names to values. Leave empty for none."), true));
   form.append(grid, thinking.region);
   const extra = [];
   if (!adding) extra.push(button(msg("Delete model"), "danger", async () => {
@@ -576,12 +617,16 @@ function modelPage(provider, model) {
   submitForm(form, adding ? msg("Add model") : msg("Save model"), async () => {
     const data = { action: adding ? "add-model" : "save-model", provider: provider.id, model: model?.id ?? id.value.trim() };
     if (!adding) changed(data, "id", id.value.trim(), model.id);
-    changed(data, "name", display.value.trim(), model?.name ?? "");
+    changed(data, "name", displayName.value.trim(), model?.name ?? "");
     changed(data, "api", api.value, model?.api ?? "");
     changed(data, "baseUrl", url.value.trim(), model?.baseUrl ?? "");
     changed(data, "contextWindow", contextWindow.value === "" ? null : contextWindow.valueAsNumber, model?.contextWindow ?? null);
     changed(data, "maxTokens", maxTokens.value === "" ? null : maxTokens.valueAsNumber, model?.maxTokens ?? null);
     changed(data, "image", image.checked, initialImage);
+    if (headers) {
+      const next = parseHeadersText(headers.value);
+      if (JSON.stringify(next) !== JSON.stringify(model?.headers ?? null)) data.headers = next;
+    }
     thinking.apply(data);
     if (!adding && Object.keys(data).length === 3) { notify("No model changes to save."); return; }
     await update(data, adding ? "Model added." : "Model saved.", () => { editModel = data.id ?? data.model; });
@@ -721,36 +766,58 @@ function backupPage() {
   return [summary, exporting, importing];
 }
 
+function switchRow(title, description, checked) {
+  const row = node("label", "setting-row");
+  const copy = node("span", "setting-copy");
+  copy.append(node("b", "", title), node("small", "", description));
+  const input = textInput("", { type: "checkbox", checked });
+  input.classList.add("switch");
+  row.append(copy, input);
+  return { row, input };
+}
+
 function settingsPage() {
   const summary = card();
   summary.append(heading(msg("SETTINGS"), msg("Editor settings"),
-    msg("Saved on this machine. Port and access changes apply after you restart /endpoint-custom-web.")));
+    msg("Saved on this machine. Port and access changes apply after you restart /endpoint-custom-web; saving choices apply immediately.")));
   const form = node("form");
   const grid = node("div", "grid");
   const port = textInput(display.port || "", { type: "number", min: "0", max: "65535", step: "1", placeholder: msg("Random") });
-  const tokenRequired = textInput("", { type: "checkbox", checked: display.tokenRequired });
-  tokenRequired.classList.add("switch");
   grid.append(
     field(msg("Port"), port, msg("Leave blank or 0 for a random port. Allowed: 1024–65535. Current address: {url}", { url: location.origin }), true),
   );
   form.append(grid);
-  const tokenRow = node("label", "setting-row");
-  const tokenCopy = node("span", "setting-copy");
-  tokenCopy.append(
-    node("b", "", msg("Require the access token")),
-    node("small", "", msg("The printed link contains a private token. Turning this off lets any local program open this editor.")),
+  const token = switchRow(
+    msg("Require the access token"),
+    msg("The printed link contains a private token. Turning this off lets any local program open this editor."),
+    display.tokenRequired,
   );
-  tokenRow.append(tokenCopy, tokenRequired);
-  form.append(tokenRow);
+  const saveKey = switchRow(
+    msg("Save API keys"),
+    msg("Allow setting or clearing API keys from the Web UI. When off, the key field is disabled and existing keys stay unchanged."),
+    display.saveApiKey,
+  );
+  const saveHeaders = switchRow(
+    msg("Save HTTP headers"),
+    msg("Allow viewing and editing provider and model HTTP headers. When off, headers are never returned or written."),
+    display.saveHeaders,
+  );
+  form.append(token.row, saveKey.row, saveHeaders.row);
   submitForm(form, msg("Save editor settings"), async () => {
     const raw = port.value.trim();
     const value = raw === "" ? 0 : Number(raw);
     if (!Number.isInteger(value) || value < 0 || value > 65535 || (value > 0 && value < 1024)) {
       throw new Error("Enter a port between 1024 and 65535, or 0 for automatic.");
     }
-    display = await request("preferences", { port: value, tokenRequired: tokenRequired.checked });
+    display = await request("preferences", {
+      port: value,
+      tokenRequired: token.input.checked,
+      saveApiKey: saveKey.input.checked,
+      saveHeaders: saveHeaders.input.checked,
+    });
     applyDisplay();
-    notify("Editor settings saved. Restart the editor to apply them.");
+    await loadAndRender();
+    notify("Editor settings saved. Restart the editor to apply port and access changes.");
   });
   summary.append(form);
   return [summary];
