@@ -791,16 +791,26 @@ function modelCombo(input, { payload, pick, isTaken = () => false } = {}) {
   let matches = [];
   let overflow = 0;
   let active = -1;
+  let searching = false;
 
   function showMenu() {
     menu.hidden = false;
+    searching = true;
     input.setAttribute("aria-expanded", "true");
     toggle.setAttribute("aria-expanded", "true");
     activeCombo = { element, contains: (target) => element.contains(target), close };
   }
 
+  function hideMenu() {
+    menu.hidden = true;
+    input.setAttribute("aria-expanded", "false");
+    toggle.setAttribute("aria-expanded", "false");
+    input.removeAttribute("aria-activedescendant");
+  }
+
   function close() {
     active = -1;
+    searching = false;
     menu.hidden = true;
     input.setAttribute("aria-expanded", "false");
     toggle.setAttribute("aria-expanded", "false");
@@ -862,8 +872,8 @@ function modelCombo(input, { payload, pick, isTaken = () => false } = {}) {
       option.addEventListener("click", () => choose(model));
       menu.append(option);
     }
-    if (!matches.length) menu.append(node("p", "combo-empty", msg("No matching models.")));
-    else if (overflow > 0) menu.append(node("p", "combo-empty", msg("Showing the first {count} matches.", { count: matches.length })));
+    if (!matches.length) return;
+    if (overflow > 0) menu.append(node("p", "combo-empty", msg("Showing the first {count} matches.", { count: matches.length })));
     syncActive();
   }
 
@@ -875,6 +885,11 @@ function modelCombo(input, { payload, pick, isTaken = () => false } = {}) {
     matches = found.slice(0, MAX_COMBO_OPTIONS);
     overflow = found.length - matches.length;
     active = -1;
+    if (!matches.length && models.length) {
+      hideMenu();
+      return;
+    }
+    if (menu.hidden) showMenu();
     render();
   }
 
@@ -949,7 +964,7 @@ function modelCombo(input, { payload, pick, isTaken = () => false } = {}) {
   }
 
   input.addEventListener("input", () => {
-    if (!loaded || menu.hidden) return;
+    if (!loaded || !searching) return;
     query = input.value;
     filter();
   });
@@ -981,7 +996,7 @@ function modelCombo(input, { payload, pick, isTaken = () => false } = {}) {
       if (selectable(active)) choose(matches[active]);
       return;
     }
-    if (event.key === "Escape" && !menu.hidden) {
+    if (event.key === "Escape" && (!menu.hidden || searching)) {
       event.preventDefault();
       event.stopPropagation();
       close();
