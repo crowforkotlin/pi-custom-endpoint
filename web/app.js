@@ -760,6 +760,37 @@ let comboCount = 0;
 let activeCombo;
 const MAX_COMBO_OPTIONS = 100;
 
+// Case-insensitive substring match first, then an in-order subsequence match so
+// separators do not break queries such as "gpt4o" or "q3c".
+function fuzzyScore(text, token) {
+  const value = text.toLowerCase();
+  const direct = value.indexOf(token);
+  if (direct >= 0) return Math.max(1, 100 - direct - Math.min(value.length - token.length, 20));
+  let at = 0;
+  let gaps = 0;
+  let last = -1;
+  for (const char of token) {
+    const next = value.indexOf(char, at);
+    if (next < 0) return undefined;
+    if (last >= 0) gaps += next - last - 1;
+    last = next;
+    at = next + 1;
+  }
+  return Math.max(1, 40 - gaps - Math.min(value.length - token.length, 20));
+}
+
+function fuzzyRank(model, tokens) {
+  let score = 0;
+  for (const token of tokens) {
+    const byId = fuzzyScore(model.id, token);
+    const byName = model.name ? fuzzyScore(model.name, token) : undefined;
+    const best = Math.max(byId ?? -1, byName === undefined ? -1 : byName * 0.8);
+    if (best < 0) return undefined;
+    score += best;
+  }
+  return score;
+}
+
 document.addEventListener("pointerdown", (event) => {
   if (activeCombo && !activeCombo.contains(event.target)) activeCombo.close();
 });
@@ -878,10 +909,17 @@ function modelCombo(input, { payload, pick, isTaken = () => false } = {}) {
   }
 
   function filter() {
-    const text = query.trim().toLowerCase();
-    const found = text
-      ? models.filter((model) => model.id.toLowerCase().includes(text) || (model.name ?? "").toLowerCase().includes(text))
-      : models;
+    const tokens = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+    let found = models;
+    if (tokens.length) {
+      found = models
+        .map((model) => ({ model, score: fuzzyRank(model, tokens) }))
+        .filter((entry) => entry.score !== undefined)
+        .sort((left, right) => right.score - left.score
+          || left.model.id.length - right.model.id.length
+          || left.model.id.localeCompare(right.model.id))
+        .map((entry) => entry.model);
+    }
     matches = found.slice(0, MAX_COMBO_OPTIONS);
     overflow = found.length - matches.length;
     active = -1;
