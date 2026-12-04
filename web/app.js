@@ -350,11 +350,6 @@ function providerForm(provider) {
   grid.append(field(msg("API key"), secret, provider?.hasKey ? msg("A key is set. Leave blank to keep it.") : msg("Optional. Leave blank for a keyless endpoint.")));
   if (provider?.hasKey) grid.append(field(msg("Clear the saved API key"), clearKey));
   form.append(grid);
-  if (combo) {
-    const detect = node("div", "detect");
-    detect.append(button(msg("Fetch models"), "", () => void combo.load()));
-    form.append(detect);
-  }
   submitForm(form, adding ? msg("Add provider") : msg("Save provider"), async () => {
     const providerId = adding ? id.value.trim() : provider.id;
     const data = { action: adding ? "add-provider" : "save-provider", provider: providerId };
@@ -571,10 +566,7 @@ function modelPage(provider, model) {
   grid.append(field(msg("Model ID"), combo.element, adding ? undefined : msg("Changing the ID renames this model.")), field(msg("Display name"), display, msg("Leave blank to show the model ID.")));
   grid.append(choiceField(msg("API protocol"), api), field(msg("Base URL"), url), field(msg("Context window"), contextWindow), field(msg("Max output tokens"), maxTokens),
     choiceField(msg("Reasoning"), thinking.reasoning), field(msg("Allow image input"), image));
-  form.append(grid);
-  const detect = node("div", "detect");
-  detect.append(button(msg("Fetch models"), "", () => void combo.load()));
-  form.append(detect, thinking.region);
+  form.append(grid, thinking.region);
   const extra = [];
   if (!adding) extra.push(button(msg("Delete model"), "danger", async () => {
     if (await confirmAction("Delete model?", msg("Remove {model} from {provider}?", { model: model.id, provider: provider.id }), "Delete model", true)) {
@@ -789,6 +781,7 @@ function modelCombo(input, { payload, pick, isTaken = () => false } = {}) {
   let matches = [];
   let overflow = 0;
   let active = -1;
+  let closingClick = false;
 
   function showMenu() {
     menu.hidden = false;
@@ -955,7 +948,19 @@ function modelCombo(input, { payload, pick, isTaken = () => false } = {}) {
     if (!loaded) void load();
     else if (menu.hidden) open();
   });
+  input.addEventListener("pointerdown", () => {
+    if (!loading && !menu.hidden) {
+      close();
+      closingClick = true;
+    } else {
+      closingClick = false;
+    }
+  });
   input.addEventListener("click", () => {
+    if (closingClick) {
+      closingClick = false;
+      return;
+    }
     if (loading) return;
     if (!loaded) void load();
     else if (menu.hidden) open();
@@ -986,7 +991,7 @@ function modelCombo(input, { payload, pick, isTaken = () => false } = {}) {
     if (document.activeElement !== input) close();
   });
 
-  return { element, load };
+  return { element };
 }
 
 function render() {
