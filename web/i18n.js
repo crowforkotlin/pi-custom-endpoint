@@ -1,5 +1,5 @@
 const zh = {
-  "Custom Endpoints": "自定义端点",
+  "Pi Custom Providers": "PI自定义服务商",
   "Connecting": "正在连接",
   "Disconnected": "连接已断开",
   "Cannot reach the editor. Open the current link from /endpoint-custom-web.": "无法连接编辑器。请打开 /endpoint-custom-web 当前打印的链接。",
@@ -275,7 +275,7 @@ function apply(node, value, attribute) {
 export function setLanguage(next) {
   language = next;
   document.documentElement.lang = next === "zh" ? "zh-Hans" : "en";
-  document.title = translate("Custom Endpoints");
+  document.title = translate("Pi Custom Providers");
   const walker = document.createTreeWalker(document.documentElement, NodeFilter.SHOW_ELEMENT);
   for (let current = walker.nextNode(); current; current = walker.nextNode()) {
     for (const [attribute, value] of bindings.get(current) ?? []) apply(current, value, attribute);
