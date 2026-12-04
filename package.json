@@ -1,6 +1,6 @@
 {
   "name": "pi-custom-endpoint",
-  "version": "0.6.0-crowforkotlin.4",
+  "version": "0.6.0-crowforkotlin.5",
   "description": "Pi and Oh My Pi extension for managing custom providers through an interactive wizard.",
   "type": "module",
   "keywords": [
