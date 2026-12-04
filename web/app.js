@@ -823,6 +823,7 @@ function modelCombo(input, { payload, pick, isTaken = () => false } = {}) {
   let overflow = 0;
   let active = -1;
   let searching = false;
+  let typed = false;
 
   function showMenu() {
     menu.hidden = false;
@@ -842,6 +843,7 @@ function modelCombo(input, { payload, pick, isTaken = () => false } = {}) {
   function close() {
     active = -1;
     searching = false;
+    typed = false;
     menu.hidden = true;
     input.setAttribute("aria-expanded", "false");
     toggle.setAttribute("aria-expanded", "false");
@@ -933,6 +935,7 @@ function modelCombo(input, { payload, pick, isTaken = () => false } = {}) {
 
   function open() {
     if (!loaded) return;
+    typed = false;
     query = "";
     filter();
     showMenu();
@@ -966,7 +969,7 @@ function modelCombo(input, { payload, pick, isTaken = () => false } = {}) {
     input.focus({ preventScroll: true });
   }
 
-  async function load() {
+  async function load(preserveQuery = false) {
     if (loading) return;
     loading = true;
     error = "";
@@ -995,34 +998,49 @@ function modelCombo(input, { payload, pick, isTaken = () => false } = {}) {
     loaded = true;
     if (activeCombo?.element === element) {
       input.focus({ preventScroll: true });
-      open();
+      if (preserveQuery || typed) {
+        query = input.value;
+        filter();
+      } else {
+        open();
+      }
     } else {
       render();
     }
   }
 
   input.addEventListener("input", () => {
-    if (!loaded || !searching) return;
+    typed = true;
+    searching = true;
     query = input.value;
+    if (!loaded) {
+      if (!loading && !error) void load(true);
+      return;
+    }
     filter();
   });
   input.addEventListener("click", () => {
     if (input.value.trim()) return;
     if (loading) return;
     if (!menu.hidden) { close(); return; }
-    if (!loaded) void load(); else open();
+    typed = false;
+    if (!loaded) void load(false); else open();
   });
   toggle.addEventListener("pointerdown", (event) => event.preventDefault());
   toggle.addEventListener("click", () => {
     if (!menu.hidden) { close(); return; }
     if (loading) return;
-    if (!loaded) void load(); else open();
+    typed = false;
+    if (!loaded) void load(false); else open();
   });
   input.addEventListener("keydown", (event) => {
     if (event.key === "ArrowDown" || event.key === "ArrowUp") {
       event.preventDefault();
       if (!loaded) {
-        if (!loading) void load();
+        if (!loading && !error) {
+          typed = false;
+          void load(false);
+        }
         return;
       }
       if (menu.hidden) open();
