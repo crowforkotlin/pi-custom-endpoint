@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createServer } from "node:http";
 import test from "node:test";
 import { createConfigBackup } from "../config-backup.ts";
 import { startWebConfig } from "../web-config.ts";
@@ -19,27 +20,37 @@ const fixtureProvider = {
 	models: [{ id: "group/example", headers: { "X-API-Key": "test-only-model-header" }, cost: { input: 1 } }],
 };
 
-async function editor(t) {
+async function editor(t, initialPreferences) {
 	let config = { providers: { gateway: structuredClone(fixtureProvider) } };
-	let preferences;
-	const server = await startWebConfig({
+	let preferences = initialPreferences;
+	const session = await startWebConfig({
 		isOmp: true, builtins: new Set(["openai"]),
 		load: () => structuredClone(config),
 		save: (next) => { config = next; },
 		loadPreferences: () => preferences,
 		savePreferences: (next) => { preferences = next; },
 	});
-	t.after(server.close);
-	const url = new URL(server.url);
-	assert.equal(url.hostname, "127.0.0.1");
-	const auth = { Authorization: `Bearer ${url.hash.slice(1)}` };
+	t.after(session.close);
+	const url = new URL(session.url);
+	const token = url.hash.slice(1);
+	const auth = token ? { Authorization: `Bearer ${token}` } : {};
 	const get = (path, headers = auth) => fetch(new URL(path, url), { headers });
 	const post = (path, value, origin = url.origin) => fetch(new URL(path, url), {
 		method: "POST",
 		headers: { ...auth, Origin: origin, "Content-Type": "application/json" },
 		body: JSON.stringify(value),
 	});
-	return { get, post, get config() { return config; } };
+	return { get, post, session, url, get config() { return config; }, get preferences() { return preferences; } };
+}
+
+function listen(server) {
+	return new Promise((resolve, reject) => {
+		server.once("error", reject);
+		server.listen(0, "127.0.0.1", () => {
+			server.off("error", reject);
+			resolve(server.address().port);
+		});
+	});
 }
 
 async function expectStatus(response, status) {
@@ -53,7 +64,8 @@ async function json(response, status = 200) {
 }
 
 test("serve bundled assets and restrict configuration access to the local session", async (t) => {
-	const { get, post } = await editor(t);
+	const { get, post, url } = await editor(t);
+	assert.equal(url.hostname, "127.0.0.1");
 	const page = await get("/", {});
 	assert.match(page.headers.get("content-security-policy"), /frame-ancestors 'none'/);
 	assert.match(await expectStatus(page, 200), /Custom Endpoints/);
@@ -75,14 +87,120 @@ test("serve bundled assets and restrict configuration access to the local sessio
 
 test("store only supported display preferences without changing model settings", async (t) => {
 	const session = await editor(t);
+	const defaults = { language: "system", appearance: "system", port: 0, tokenRequired: true };
 	const { revision } = await json(await session.get("/api/state"));
-	assert.deepEqual(await json(await session.get("/api/preferences")), { language: "system", appearance: "system" });
+	assert.deepEqual(await json(await session.get("/api/preferences")), defaults);
 	await expectStatus(await session.get("/api/preferences", {}), 401);
 	await expectStatus(await session.post("/api/preferences", { language: "zh", appearance: "other" }), 400);
 	const preference = { language: "zh", appearance: "dark" };
-	assert.deepEqual(await json(await session.post("/api/preferences", { ...preference, extra: "not stored" })), preference);
-	assert.deepEqual(await json(await session.get("/api/preferences")), preference);
+	assert.deepEqual(await json(await session.post("/api/preferences", { ...preference, extra: "not stored" })), { ...defaults, ...preference });
+	assert.deepEqual(await json(await session.get("/api/preferences")), { ...defaults, ...preference });
 	assert.equal((await json(await session.get("/api/state"))).revision, revision);
+});
+
+test("save editor port and access preferences with validation", async (t) => {
+	const session = await editor(t);
+	await expectStatus(await session.post("/api/preferences", { port: 80 }), 400);
+	await expectStatus(await session.post("/api/preferences", { port: 8787.5 }), 400);
+	await expectStatus(await session.post("/api/preferences", { port: "8787" }), 400);
+	await expectStatus(await session.post("/api/preferences", { tokenRequired: "yes" }), 400);
+	const saved = await json(await session.post("/api/preferences", { port: 8787, tokenRequired: false }));
+	assert.deepEqual(saved, { language: "system", appearance: "system", port: 8787, tokenRequired: false });
+	assert.deepEqual(session.preferences, saved);
+	assert.deepEqual(await json(await session.get("/api/preferences")), saved);
+});
+
+test("listen on the configured port and fall back when it is busy", async (t) => {
+	const blocker = createServer();
+	const busy = await listen(blocker);
+	t.after(() => blocker.close());
+
+	const fallback = await editor(t, { language: "system", appearance: "system", port: busy, tokenRequired: true });
+	assert.equal(fallback.session.preferredPort, busy);
+	assert.equal(fallback.session.portFallback, true);
+	assert.notEqual(fallback.session.port, busy);
+	assert.equal(fallback.url.port, String(fallback.session.port));
+	assert.equal((await json(await fallback.get("/api/state"))).providers.length, 1);
+
+	const free = createServer();
+	const preferred = await listen(free);
+	await new Promise((resolve) => free.close(resolve));
+	const stable = await editor(t, { language: "system", appearance: "system", port: preferred, tokenRequired: true });
+	assert.equal(stable.session.preferredPort, preferred);
+	assert.equal(stable.session.port, preferred);
+	assert.equal(stable.session.portFallback, false);
+	assert.equal(stable.url.port, String(preferred));
+});
+
+test("skip the access token when protection is disabled", async (t) => {
+	const session = await editor(t, { language: "system", appearance: "system", port: 0, tokenRequired: false });
+	assert.equal(session.url.hash, "");
+	assert.equal(session.session.tokenRequired, false);
+	assert.equal((await json(await session.get("/api/state", {}))).isOmp, true);
+	await expectStatus(await session.post("/api/preferences", { appearance: "dark" }, "https://other.example.test"), 403);
+	assert.equal((await json(await session.post("/api/preferences", { appearance: "dark" }))).appearance, "dark");
+});
+
+test("probe model lists and bulk add models with discovered defaults", async (t) => {
+	let upstreamRequest;
+	const upstream = createServer((req, res) => {
+		upstreamRequest = { url: req.url, authorization: req.headers.authorization };
+		res.writeHead(200, { "Content-Type": "application/json" });
+		res.end(JSON.stringify({ data: [
+			{ id: "alpha", name: "Alpha", context_length: 32000 },
+			{ id: "beta", architecture: { input_modalities: ["text", "image"] }, supported_parameters: ["reasoning"], top_provider: { max_completion_tokens: 4096 } },
+		] }));
+	});
+	const port = await listen(upstream);
+	t.after(() => upstream.close());
+	const session = await editor(t);
+	const probed = await json(await session.post("/api/probe", { provider: "gateway", baseUrl: `http://127.0.0.1:${port}/v1`, apiKey: "typed-key" }));
+	assert.deepEqual(probed.models, [
+		{ id: "alpha", name: "Alpha", contextWindow: 32000 },
+		{ id: "beta", maxTokens: 4096, image: true, reasoning: true },
+	]);
+	assert.deepEqual(upstreamRequest, { url: "/v1/models", authorization: "Bearer typed-key" });
+	await json(await session.post("/api/probe", { provider: "gateway", baseUrl: `http://127.0.0.1:${port}`, apiKey: "typed-key" }));
+	assert.deepEqual(upstreamRequest, { url: "/v1/models", authorization: "Bearer typed-key" });
+
+	const { revision } = await json(await session.get("/api/state"));
+	await expectStatus(await session.post("/api/update", {
+		action: "add-models", provider: "gateway", revision,
+		models: [probed.models[0], { ...probed.models[1], reasoning: "on" }],
+	}), 200);
+	assert.deepEqual(session.config.providers.gateway.models.slice(1), [
+		{ id: "alpha", name: "Alpha", input: ["text", "image"], contextWindow: 32000 },
+		{ id: "beta", input: ["text", "image"], maxTokens: 4096, reasoning: true },
+	]);
+	await expectStatus(await session.post("/api/update", {
+		action: "add-models", provider: "gateway", revision: (await json(await session.get("/api/state"))).revision,
+		models: [{ id: "alpha" }],
+	}), 409);
+});
+
+test("rename a model id while keeping settings and reject collisions", async (t) => {
+	const session = await editor(t);
+	let { revision } = await json(await session.get("/api/state"));
+	await expectStatus(await session.post("/api/update", {
+		action: "save-model", provider: "gateway", model: "group/example", id: "group/renamed", revision,
+	}), 200);
+	assert.equal(session.config.providers.gateway.models[0].id, "group/renamed");
+	assert.deepEqual(session.config.providers.gateway.models[0].headers, fixtureProvider.models[0].headers);
+	assert.deepEqual(session.config.providers.gateway.models[0].cost, { input: 1 });
+
+	({ revision } = await json(await session.get("/api/state")));
+	await expectStatus(await session.post("/api/update", {
+		action: "add-models", provider: "gateway", revision, models: [{ id: "second" }],
+	}), 200);
+	({ revision } = await json(await session.get("/api/state")));
+	await expectStatus(await session.post("/api/update", {
+		action: "save-model", provider: "gateway", model: "group/renamed", id: "second", revision,
+	}), 409);
+	assert.ok(session.config.providers.gateway.models.some((model) => model.id === "group/renamed"));
+	await expectStatus(await session.post("/api/update", {
+		action: "save-model", provider: "gateway", model: "group/renamed", id: "  ", revision,
+	}), 400);
+	assert.ok(session.config.providers.gateway.models.some((model) => model.id === "group/renamed"));
 });
 
 test("save model settings without replacing unrelated settings and reject stale saves", async (t) => {

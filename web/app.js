@@ -95,7 +95,7 @@ function connection(label, status) {
 }
 
 async function request(path, data, download = false) {
-  const headers = { Authorization: `Bearer ${token}` };
+  const headers = token ? { Authorization: `Bearer ${token}` } : {};
   const options = { headers, cache: "no-store", credentials: "omit", redirect: "error" };
   if (data !== undefined) {
     headers["Content-Type"] = "application/json";
@@ -248,7 +248,7 @@ function moveElements(list, before) {
 }
 
 function renderSidebar(animate = true) {
-  for (const kind of ["providers", "backups"]) {
+  for (const kind of ["providers", "backups", "settings"]) {
     const nav = $(`${kind}-nav`);
     if (kind === page) nav.setAttribute("aria-current", "page");
     else nav.removeAttribute("aria-current");
@@ -342,11 +342,19 @@ function providerForm(provider) {
   const url = textInput(provider?.baseUrl, { type: "url", placeholder: "https://api.example.com/v1", required: adding, maxLength: 2048 });
   const secret = textInput("", { type: "password", autocomplete: "new-password", maxLength: 8192 });
   const clearKey = textInput("", { type: "checkbox" });
-  if (adding) grid.append(field(msg("Provider ID"), id), field(msg("First model ID"), first));
+  const combo = adding ? modelCombo(first, {
+    payload: () => ({ api: api.value || undefined, baseUrl: url.value.trim() || undefined, apiKey: secret.value || undefined }),
+  }) : undefined;
+  if (adding) grid.append(field(msg("Provider ID"), id), field(msg("First model ID"), combo.element));
   grid.append(choiceField(msg("API protocol"), api), field(msg("Base URL"), url));
   grid.append(field(msg("API key"), secret, provider?.hasKey ? msg("A key is set. Leave blank to keep it.") : msg("Optional. Leave blank for a keyless endpoint.")));
   if (provider?.hasKey) grid.append(field(msg("Clear the saved API key"), clearKey));
   form.append(grid);
+  if (combo) {
+    const detect = node("div", "detect");
+    detect.append(button(msg("Fetch models"), "", () => void combo.load()));
+    form.append(detect);
+  }
   submitForm(form, adding ? msg("Add provider") : msg("Save provider"), async () => {
     const providerId = adding ? id.value.trim() : provider.id;
     const data = { action: adding ? "add-provider" : "save-provider", provider: providerId };
@@ -388,7 +396,75 @@ function providerPage(provider) {
   const title = node("div", "heading");
   const add = button(msg("Add model"), "primary", () => navigate("providers", provider.id, null));
   add.dataset.modelAdd = "true";
-  title.append(node("h2", "", msg("Models")), add);
+  const discovery = node("section");
+  discovery.hidden = true;
+  const fetch = button(msg("Fetch models"), "", () => {
+    void perform(async () => {
+      renderDiscovery((await request("probe", { provider: provider.id })).models);
+    });
+  });
+  function renderDiscovery(found) {
+    discovery.hidden = false;
+    discovery.replaceChildren();
+    const known = new Set(provider.models.map((model) => model.id));
+    const fresh = found.filter((model) => !known.has(model.id));
+    if (!found.length) {
+      discovery.append(node("p", "hint", msg("The endpoint returned no models.")));
+      return;
+    }
+    if (!fresh.length) {
+      discovery.append(node("p", "hint", msg("No new models — the endpoint only returned models that are already configured.")));
+      return;
+    }
+    const list = node("div", "pick-list");
+    const picks = [];
+    for (const model of fresh) {
+      const row = node("label", "pick");
+      const check = textInput("", { type: "checkbox" });
+      const name = node("span", "pick-name");
+      name.append(node("b", "", model.name && model.name !== model.id ? model.name : model.id));
+      if (model.name && model.name !== model.id) name.append(node("small", "muted", model.id));
+      const meta = node("small", "pick-meta");
+      if (model.contextWindow) meta.append(node("span", "", msg("Context {count}", { count: model.contextWindow.toLocaleString() })));
+      if (model.maxTokens) meta.append(node("span", "", msg("Output {count}", { count: model.maxTokens.toLocaleString() })));
+      row.append(check, name, meta);
+      picks.push([model, check]);
+      list.append(row);
+    }
+    const footer = node("div", "actions");
+    const all = () => picks.every(([, check]) => check.checked);
+    const selectAll = button(msg("Select all"), "", () => {
+      const select = !all();
+      for (const [, check] of picks) check.checked = select;
+      bind(selectAll, msg(select ? "Clear selection" : "Select all"));
+    });
+    for (const [, check] of picks) check.addEventListener("change", () => bind(selectAll, msg(all() ? "Clear selection" : "Select all")));
+    const addSelected = button(msg("Add selected models"), "primary", () => {
+      const chosen = picks.filter(([, check]) => check.checked).map(([model]) => model);
+      if (!chosen.length) {
+        notify("Select at least one model.", true);
+        return;
+      }
+      const payload = chosen.map((model) => ({
+        id: model.id,
+        ...(model.name && model.name !== model.id ? { name: model.name } : {}),
+        ...(model.contextWindow ? { contextWindow: model.contextWindow } : {}),
+        ...(model.maxTokens ? { maxTokens: model.maxTokens } : {}),
+        ...(typeof model.image === "boolean" ? { image: model.image } : {}),
+        ...(model.reasoning === true ? { reasoning: "on" } : {}),
+      }));
+      void perform(() => update(
+        { action: "add-models", provider: provider.id, models: payload },
+        msg(chosen.length === 1 ? "Added {count} model." : "Added {count} models.", { count: chosen.length }),
+      ));
+    });
+    footer.append(selectAll, addSelected);
+    discovery.append(list, footer);
+    discovery.scrollIntoView({ block: "nearest" });
+  }
+  const actions = node("div", "actions");
+  actions.append(fetch, add);
+  title.append(node("h2", "", msg("Models")), actions);
   models.append(title);
   if (!provider.models.length) models.append(node("p", "hint", msg("No model entries yet.")));
   else {
@@ -405,6 +481,7 @@ function providerPage(provider) {
     }
     models.append(rows);
   }
+  models.append(discovery);
   return [summary, providerForm(provider), models];
 }
 
@@ -477,11 +554,27 @@ function modelPage(provider, model) {
   const initialImage = model ? model.image === true : true;
   const image = textInput("", { type: "checkbox", checked: initialImage });
   const thinking = reasoningControls(model);
-  if (adding) grid.append(field(msg("Model ID"), id), field(msg("Display name"), display));
-  else grid.append(field(msg("Display name"), display, msg("Leave blank to show the model ID."), true));
+  const combo = modelCombo(id, {
+    payload: () => ({ provider: provider.id, api: api.value || undefined, baseUrl: url.value.trim() || undefined }),
+    isTaken: (modelId) => modelId !== model?.id && provider.models.some((entry) => entry.id === modelId),
+    pick: (found) => {
+      if (found.name && found.name !== found.id) display.value = found.name;
+      if (found.contextWindow) contextWindow.value = String(found.contextWindow);
+      if (found.maxTokens) maxTokens.value = String(found.maxTokens);
+      if (typeof found.image === "boolean") image.checked = found.image;
+      if (found.reasoning === true) {
+        thinking.reasoning.set("on");
+        thinking.reasoning.element.dispatchEvent(new Event("change", { bubbles: true }));
+      }
+    },
+  });
+  grid.append(field(msg("Model ID"), combo.element, adding ? undefined : msg("Changing the ID renames this model.")), field(msg("Display name"), display, msg("Leave blank to show the model ID.")));
   grid.append(choiceField(msg("API protocol"), api), field(msg("Base URL"), url), field(msg("Context window"), contextWindow), field(msg("Max output tokens"), maxTokens),
     choiceField(msg("Reasoning"), thinking.reasoning), field(msg("Allow image input"), image));
-  form.append(grid, thinking.region);
+  form.append(grid);
+  const detect = node("div", "detect");
+  detect.append(button(msg("Fetch models"), "", () => void combo.load()));
+  form.append(detect, thinking.region);
   const extra = [];
   if (!adding) extra.push(button(msg("Delete model"), "danger", async () => {
     if (await confirmAction("Delete model?", msg("Remove {model} from {provider}?", { model: model.id, provider: provider.id }), "Delete model", true)) {
@@ -490,6 +583,7 @@ function modelPage(provider, model) {
   }));
   submitForm(form, adding ? msg("Add model") : msg("Save model"), async () => {
     const data = { action: adding ? "add-model" : "save-model", provider: provider.id, model: model?.id ?? id.value.trim() };
+    if (!adding) changed(data, "id", id.value.trim(), model.id);
     changed(data, "name", display.value.trim(), model?.name ?? "");
     changed(data, "api", api.value, model?.api ?? "");
     changed(data, "baseUrl", url.value.trim(), model?.baseUrl ?? "");
@@ -498,7 +592,7 @@ function modelPage(provider, model) {
     changed(data, "image", image.checked, initialImage);
     thinking.apply(data);
     if (!adding && Object.keys(data).length === 3) { notify("No model changes to save."); return; }
-    await update(data, adding ? "Model added." : "Model saved.", () => { editModel = data.model; });
+    await update(data, adding ? "Model added." : "Model saved.", () => { editModel = data.id ?? data.model; });
   }, extra);
   section.append(form);
   return section;
@@ -635,6 +729,266 @@ function backupPage() {
   return [summary, exporting, importing];
 }
 
+function settingsPage() {
+  const summary = card();
+  summary.append(heading(msg("SETTINGS"), msg("Editor settings"),
+    msg("Saved on this machine. Port and access changes apply after you restart /endpoint-custom-web.")));
+  const form = node("form");
+  const grid = node("div", "grid");
+  const port = textInput(display.port || "", { type: "number", min: "0", max: "65535", step: "1", placeholder: msg("Random") });
+  const tokenRequired = textInput("", { type: "checkbox", checked: display.tokenRequired });
+  grid.append(
+    field(msg("Port"), port, msg("Leave blank or 0 for a random port. Allowed: 1024–65535. Current address: {url}", { url: location.origin }), true),
+    field(msg("Require the access token"), tokenRequired, msg("The printed link contains a private token. Turning this off lets any local program open this editor."), true),
+  );
+  form.append(grid);
+  submitForm(form, msg("Save editor settings"), async () => {
+    const raw = port.value.trim();
+    const value = raw === "" ? 0 : Number(raw);
+    if (!Number.isInteger(value) || value < 0 || value > 65535 || (value > 0 && value < 1024)) {
+      throw new Error("Enter a port between 1024 and 65535, or 0 for automatic.");
+    }
+    display = await request("preferences", { port: value, tokenRequired: tokenRequired.checked });
+    applyDisplay();
+    notify("Editor settings saved. Restart the editor to apply them.");
+  });
+  summary.append(form);
+  return [summary];
+}
+
+let comboCount = 0;
+let activeCombo;
+const MAX_COMBO_OPTIONS = 100;
+
+document.addEventListener("pointerdown", (event) => {
+  if (activeCombo && !activeCombo.contains(event.target)) activeCombo.close();
+});
+
+function modelCombo(input, { payload, pick, isTaken = () => false } = {}) {
+  const element = node("div", "combo");
+  const menu = node("div", "combo-menu");
+  const listId = `models-${++comboCount}`;
+  menu.id = listId;
+  menu.setAttribute("role", "listbox");
+  bind(menu, msg("Fetched models"), "aria-label");
+  menu.hidden = true;
+  const caret = node("span", "combo-caret");
+  caret.append(icon("chevron"));
+  caret.setAttribute("aria-hidden", "true");
+  element.append(input, caret, menu);
+  input.setAttribute("role", "combobox");
+  input.setAttribute("aria-autocomplete", "list");
+  input.setAttribute("aria-expanded", "false");
+  input.setAttribute("aria-controls", listId);
+
+  let models = [];
+  let loaded = false;
+  let loading = false;
+  let error = "";
+  let query = "";
+  let matches = [];
+  let overflow = 0;
+  let active = -1;
+
+  function showMenu() {
+    menu.hidden = false;
+    input.setAttribute("aria-expanded", "true");
+    activeCombo = { element, contains: (target) => element.contains(target), close };
+  }
+
+  function close() {
+    active = -1;
+    menu.hidden = true;
+    input.setAttribute("aria-expanded", "false");
+    input.removeAttribute("aria-busy");
+    input.removeAttribute("aria-activedescendant");
+    if (activeCombo?.element === element) activeCombo = undefined;
+  }
+
+  function syncActive() {
+    const options = [...menu.querySelectorAll(".combo-option")];
+    options.forEach((option, index) => option.setAttribute("aria-selected", String(index === active)));
+    if (active >= 0 && options[active] && !options[active].disabled) {
+      input.setAttribute("aria-activedescendant", options[active].id);
+      options[active].scrollIntoView({ block: "nearest" });
+    } else {
+      input.removeAttribute("aria-activedescendant");
+    }
+  }
+
+  function render() {
+    menu.replaceChildren();
+    if (loading) {
+      menu.append(node("p", "combo-empty", msg("Fetching models…")));
+      return;
+    }
+    if (error) {
+      const detail = node("div", "combo-empty");
+      detail.append(node("p", "", msg("Probe failed; you can still type an ID.")), node("small", "combo-detail", msg(error)));
+      menu.append(detail);
+      return;
+    }
+    if (loaded && !models.length) {
+      menu.append(node("p", "combo-empty", msg("No models to add; type an ID.")));
+      return;
+    }
+    for (const [index, model] of matches.entries()) {
+      const taken = isTaken(model.id);
+      const option = node("button", "combo-option");
+      option.type = "button";
+      option.id = `${listId}-${index}`;
+      option.setAttribute("role", "option");
+      option.setAttribute("aria-selected", String(index === active));
+      option.disabled = taken;
+      option.tabIndex = -1;
+      const check = node("span", "combo-check");
+      if (model.id === input.value) check.append(icon("check"));
+      const label = node("span", "combo-label");
+      label.append(node("b", "", model.id));
+      if (model.name && model.name !== model.id) label.append(node("small", "", model.name));
+      option.append(check, label);
+      if (taken) option.append(node("small", "combo-taken", msg("Already added")));
+      else if (model.contextWindow || model.maxTokens) {
+        const meta = node("small", "combo-meta");
+        if (model.contextWindow) meta.append(node("span", "", msg("Context {count}", { count: model.contextWindow.toLocaleString() })));
+        if (model.maxTokens) meta.append(node("span", "", msg("Output {count}", { count: model.maxTokens.toLocaleString() })));
+        option.append(meta);
+      }
+      option.addEventListener("pointerdown", (event) => event.preventDefault());
+      option.addEventListener("click", () => choose(model));
+      menu.append(option);
+    }
+    if (!matches.length) menu.append(node("p", "combo-empty", msg("No matching models.")));
+    else if (overflow > 0) menu.append(node("p", "combo-empty", msg("Showing the first {count} matches.", { count: matches.length })));
+    syncActive();
+  }
+
+  function filter() {
+    const text = query.trim().toLowerCase();
+    const found = text
+      ? models.filter((model) => model.id.toLowerCase().includes(text) || (model.name ?? "").toLowerCase().includes(text))
+      : models;
+    matches = found.slice(0, MAX_COMBO_OPTIONS);
+    overflow = found.length - matches.length;
+    active = -1;
+    render();
+  }
+
+  function open() {
+    if (!loaded) return;
+    query = "";
+    filter();
+    showMenu();
+  }
+
+  function selectable(index) {
+    return index >= 0 && index < matches.length && !isTaken(matches[index].id);
+  }
+
+  function step(direction) {
+    if (!matches.length) return;
+    let next = active;
+    for (let count = 0; count < matches.length; count++) {
+      next = next < 0
+        ? (direction > 0 ? 0 : matches.length - 1)
+        : (next + direction + matches.length) % matches.length;
+      if (selectable(next)) {
+        active = next;
+        syncActive();
+        return;
+      }
+    }
+  }
+
+  function choose(model) {
+    if (isTaken(model.id)) return;
+    input.value = model.id;
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    pick?.(model);
+    close();
+    input.focus({ preventScroll: true });
+  }
+
+  async function load() {
+    if (loading) return;
+    loading = true;
+    error = "";
+    active = -1;
+    input.setAttribute("aria-busy", "true");
+    showMenu();
+    render();
+    let found;
+    try {
+      ({ models: found } = await request("probe", payload()));
+    } catch (reason) {
+      loading = false;
+      input.removeAttribute("aria-busy");
+      if (!input.isConnected) return;
+      error = reason.message;
+      loaded = false;
+      models = [];
+      matches = [];
+      render();
+      return;
+    }
+    loading = false;
+    input.removeAttribute("aria-busy");
+    if (!input.isConnected) return;
+    models = found;
+    loaded = true;
+    if (activeCombo?.element === element || document.activeElement === input) {
+      input.focus({ preventScroll: true });
+      open();
+    } else {
+      render();
+    }
+  }
+
+  input.addEventListener("input", () => {
+    if (!loaded) return;
+    query = input.value;
+    filter();
+    showMenu();
+  });
+  input.addEventListener("focus", () => {
+    if (loading) return;
+    if (!loaded) void load();
+    else if (menu.hidden) open();
+  });
+  input.addEventListener("click", () => {
+    if (loading) return;
+    if (!loaded) void load();
+    else if (menu.hidden) open();
+  });
+  input.addEventListener("keydown", (event) => {
+    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      event.preventDefault();
+      if (!loaded) {
+        if (!loading) void load();
+        return;
+      }
+      if (menu.hidden) open();
+      step(event.key === "ArrowDown" ? 1 : -1);
+      return;
+    }
+    if (event.key === "Enter" && !menu.hidden && active >= 0) {
+      event.preventDefault();
+      if (selectable(active)) choose(matches[active]);
+      return;
+    }
+    if (event.key === "Escape" && !menu.hidden) {
+      event.preventDefault();
+      event.stopPropagation();
+      close();
+    }
+  });
+  input.addEventListener("focusout", () => {
+    if (document.activeElement !== input) close();
+  });
+
+  return { element, load };
+}
+
 function render() {
   pageMotion?.cancel();
   closeChoices();
@@ -643,6 +997,7 @@ function render() {
   const model = provider?.models.find((item) => item.id === editModel);
   let sections;
   if (page === "backups") sections = backupPage();
+  else if (page === "settings") sections = settingsPage();
   else if (addProvider) sections = [providerForm()];
   else if (provider && (editModel === null || model)) sections = [modelPage(provider, model)];
   else if (provider) sections = providerPage(provider);
@@ -718,10 +1073,10 @@ dialog.addEventListener("cancel", (event) => { event.preventDefault(); dismissDi
 motion.addEventListener("change", () => { if (motion.matches) pageMotion?.finish(); });
 $("providers-nav").addEventListener("click", () => navigate("providers"));
 $("backups-nav").addEventListener("click", () => navigate("backups"));
+$("settings-nav").addEventListener("click", () => navigate("settings"));
 $("add-provider").addEventListener("click", () => navigate("providers", undefined, undefined, true));
 search.addEventListener("input", renderSidebar);
 try {
-  if (!token) throw new Error("Open the private link printed by /endpoint-custom-web in Pi or OMP.");
   display = await request("preferences");
   applyDisplay();
   $("preferences").hidden = false;
