@@ -1,6 +1,8 @@
 # pi-custom-endpoint
 
-> This project is a fork of the original [ratatulieoi/better-custom](https://github.com/ratatulieoi/better-custom) repository.
+> This project is a maintained fork of the original [ratatulieoi/better-custom](https://github.com/ratatulieoi/better-custom) repository.
+>
+> The npm package `pi-custom-endpoint` is published from upstream and may lag behind this fork. Install and update from this repository so you get the OMP 19.x compatibility work and the Ghostty/Kitty keyboard fixes.
 
 A better way to add custom providers for Pi and Oh My Pi (OMP).
 
@@ -18,6 +20,7 @@ A better way to add custom providers for Pi and Oh My Pi (OMP).
   - existing `$ENV` and `!command` keys are still resolved when re-probing
 - Auto-probe `/models` for OpenAI Chat Completions and Responses endpoints, including endpoints that expose route groups
 - Multi-select model picker that searches both advertised names and model IDs
+- Arrow keys and Escape work under the Kitty keyboard protocol, including Ghostty with Caps Lock or Num Lock enabled
 - Unique provider names — the wizard refuses to overwrite an existing provider
 - Use advertised text/image inputs when available; otherwise enable both by default
 - In OMP, inherit thinking defaults or set the mode, allowed levels, and default level per model
@@ -27,14 +30,16 @@ A better way to add custom providers for Pi and Oh My Pi (OMP).
 
 ### Pi
 
-From npm:
+Install the latest release from this fork (pinning the tag makes installs reproducible):
+
 ```bash
-pi install npm:pi-custom-endpoint
+pi install https://github.com/crowforkotlin/pi-custom-endpoint#v0.6.1
 ```
 
-From GitHub:
+To follow the `main` branch instead:
+
 ```bash
-pi install https://github.com/crowforkotlin/pi-custom-endpoint
+pi install https://github.com/crowforkotlin/pi-custom-endpoint#main
 ```
 
 ### Oh My Pi (OMP)
@@ -64,32 +69,34 @@ pi install https://github.com/crowforkotlin/pi-custom-endpoint
 **Step 2 — Install extension:**
 
 ```bash
-# From npm:
-omp install pi-custom-endpoint
+# Latest release (recommended):
+omp install https://github.com/crowforkotlin/pi-custom-endpoint#v0.6.1
 
-# From GitHub:
-omp install https://github.com/crowforkotlin/pi-custom-endpoint
+# Track the main branch:
+omp install https://github.com/crowforkotlin/pi-custom-endpoint#main
 ```
 
 ### Update
 
 **Pi:**
 ```bash
-# Re-install from npm to update:
-pi install npm:pi-custom-endpoint@latest
-
-# Or update directly if installed via npm:
-pi update pi-custom-endpoint
+# Reinstall the release tag:
+pi install https://github.com/crowforkotlin/pi-custom-endpoint#v0.6.1
 ```
 
 **Oh My Pi (OMP):**
 ```bash
-# Update to latest npm release:
-omp install pi-custom-endpoint@latest
+# Reinstall the release tag (this also works as an update):
+omp install https://github.com/crowforkotlin/pi-custom-endpoint#v0.6.1 --force
 
-# Or force re-install:
-omp install pi-custom-endpoint --force
+# Or track the latest main-branch commit:
+omp install https://github.com/crowforkotlin/pi-custom-endpoint#main --force
+
+# Check the installed version:
+omp plugin list
 ```
+
+After updating, restart the Pi/OMP session so the extension reloads.
 
 ### Uninstall / Remove
 
@@ -219,6 +226,12 @@ python3 -I tests/omp_compat.py
 No OMP installation or binary paths are needed. The script downloads OMP 19.1.0 and 19.4.1, verifies their SHA-256 checksums, and loads the checkout's `index.ts` in each version. It prints `PASS` for each version that registers both `/endpoint-custom` and `/endpoint-custom-web`. This test does not open the menu, start the browser editor, or call a model API.
 
 The script uses separate temporary homes, leaves your installed OMP and `~/.omp` alone, and removes its downloads when it exits.
+
+## Branches and releases
+
+- `main` is the single stable branch. Every release is tagged `vX.Y.Z` and is installable with the commands above.
+- `feature/*` branches contain work in progress and are merged into `main` before a release.
+- `release/fork-0.6.0` is a historical release branch kept for reference; do not install from it.
 
 ## Files
 
