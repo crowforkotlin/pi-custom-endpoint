@@ -313,6 +313,39 @@ function normalizeSelectItems(items: Array<string | SelectItem>): SelectItem[] {
 
 type PickerKey = "up" | "down" | "enter" | "escape" | "backspace" | "space";
 
+// Kitty keyboard protocol modifier bits. Caps Lock and Num Lock are lock state,
+// not chords: Ghostty (and other terminals) include them in every key event, so
+// a plain Up arrives as CSI 1;129A and Esc as CSI 27;129u while Num Lock is on.
+const KITTY_LOCK_MODIFIERS = 64 | 128;
+const KITTY_FUNCTIONAL_KEYS: Readonly<Record<number, PickerKey>> = {
+	8: "backspace",
+	13: "enter",
+	27: "escape",
+	32: "space",
+	127: "backspace",
+	57344: "escape",
+	57345: "enter",
+	57347: "backspace",
+	57352: "up",
+	57353: "down",
+	57401: "down",
+	57407: "up",
+	57414: "enter",
+	57419: "up",
+	57420: "down",
+};
+
+/** Non-lock modifiers of a kitty key event; undefined for releases and hyper/meta chords. */
+function kittyModifiers(field: string | undefined): number | undefined {
+	const [modsText, eventText] = (field ?? "").split(":");
+	if (eventText === "3") return undefined;
+	const mods = modsText ? Number(modsText) : 1;
+	if (!Number.isInteger(mods) || mods < 1) return undefined;
+	const mask = mods - 1;
+	if (mask & (16 | 32)) return undefined;
+	return mask & ~KITTY_LOCK_MODIFIERS;
+}
+
 function pickerKey(data: string): PickerKey | undefined {
 	switch (data) {
 		case "\x1b[A": case "\x1bOA": return "up";
@@ -325,17 +358,16 @@ function pickerKey(data: string): PickerKey | undefined {
 
 	// Both versions of ctx.ui.custom forward raw input, including Kitty CSI sequences.
 	// Accept unmodified presses/repeats, not modified keys or release events.
-	const arrow = /^\x1b\[(?:1(?:;1(?::[12])?)?)?([AB])$/.exec(data);
-	if (arrow) return arrow[1] === "A" ? "up" : "down";
-	const codepoint = /^\x1b\[(\d+)(?:;1(?::[12])?)?u$/.exec(data);
-	switch (codepoint?.[1]) {
-		case "13": case "57414": return "enter";
-		case "27": return "escape";
-		case "8": case "127": return "backspace";
-		case "32": return "space";
-		case "57407": case "57419": return "up";
-		case "57401": case "57420": return "down";
+	const arrow = /^\x1b\[(?:1)?(?:;([0-9:]+))?([ABCD])$/.exec(data);
+	if (arrow) {
+		if (kittyModifiers(arrow[1]) !== 0) return undefined;
+		if (arrow[2] === "A") return "up";
+		if (arrow[2] === "B") return "down";
+		return undefined;
 	}
+	const codepoint = /^\x1b\[([0-9:]+)(?:;([0-9:]*))?(?:;[0-9:]*)?u$/.exec(data);
+	if (!codepoint || kittyModifiers(codepoint[2]) !== 0) return undefined;
+	return KITTY_FUNCTIONAL_KEYS[Number(codepoint[1].split(":")[0])];
 }
 
 async function selectOne(
@@ -1936,8 +1968,9 @@ function promptMaskedInput(ctx: CommandContext, title: string): Promise<string |
 				if (key === "escape" || data === "\x03") return done(null);
 				if (key === "backspace") value = [...value].slice(0, -1).join("");
 				else {
-					const kitty = /^\x1b\[(\d+)(?:;[12](?::[12])?)?u$/.exec(data);
-					const code = kitty ? Number(kitty[1]) : undefined;
+					const kitty = /^\x1b\[([0-9]+)(?::[0-9]+){0,2}(?:;([0-9:]*))?(?:;[0-9:]*)?u$/.exec(data);
+					const kittyMask = kitty ? kittyModifiers(kitty[2]) : undefined;
+					const code = kitty && (kittyMask === 0 || kittyMask === 1) ? Number(kitty[1]) : undefined;
 					if (code !== undefined && (code > 0x10ffff || (code >= 57344 && code <= 63743))) return;
 					const text = key === "space" ? " " : code === undefined
 						? data.replace(/^\x1b\[200~([^]*)\x1b\[201~$/, "$1") : String.fromCodePoint(code);
