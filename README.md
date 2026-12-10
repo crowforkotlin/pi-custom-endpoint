@@ -33,7 +33,7 @@ A better way to add custom providers for Pi and Oh My Pi (OMP).
 Install the latest release from this fork (pinning the tag makes installs reproducible):
 
 ```bash
-pi install https://github.com/crowforkotlin/pi-custom-endpoint@v0.6.1
+pi install https://github.com/crowforkotlin/pi-custom-endpoint@v0.6.2
 ```
 
 To follow the `main` branch instead:
@@ -72,7 +72,7 @@ Pi selects a git ref with `@`; a `#ref` fragment is passed to `git clone` as par
 
 ```bash
 # Latest release (recommended):
-omp install https://github.com/crowforkotlin/pi-custom-endpoint#v0.6.1
+omp install https://github.com/crowforkotlin/pi-custom-endpoint#v0.6.2
 
 # Track the main branch:
 omp install https://github.com/crowforkotlin/pi-custom-endpoint#main
@@ -83,13 +83,13 @@ omp install https://github.com/crowforkotlin/pi-custom-endpoint#main
 **Pi:**
 ```bash
 # Reinstall the release tag:
-pi install https://github.com/crowforkotlin/pi-custom-endpoint@v0.6.1
+pi install https://github.com/crowforkotlin/pi-custom-endpoint@v0.6.2
 ```
 
 **Oh My Pi (OMP):**
 ```bash
 # Reinstall the release tag (this also works as an update):
-omp install https://github.com/crowforkotlin/pi-custom-endpoint#v0.6.1 --force
+omp install https://github.com/crowforkotlin/pi-custom-endpoint#v0.6.2 --force
 
 # Or track the latest main-branch commit:
 omp install https://github.com/crowforkotlin/pi-custom-endpoint#main --force
