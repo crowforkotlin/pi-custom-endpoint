@@ -8,6 +8,8 @@ import { dirname, join, resolve } from "node:path";
 import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
 import { createConfigBackup, MAX_BACKUP_BYTES, mergeBackupProviders, parseConfigBackup, readBackupProviders } from "./config-backup.ts";
 import type { BackupProviders } from "./config-backup.ts";
+import { applyReasoning, readReasoningCeiling, readReasoningProviderString, REASONING_LEVELS, suggestedThinkingMode, THINKING_EFFORTS, THINKING_MODES } from "./reasoning.ts";
+import type { ReasoningCeiling, ThinkingLevel } from "./reasoning.ts";
 import { startWebConfig } from "./web-config.ts";
 import type { WebPreferences, WebConfigSession } from "./web-config.ts";
 
@@ -19,11 +21,6 @@ const OMP_APIS = [
 ] as const;
 type ProviderStyle = "openai" | "anthropic" | "ollama" | "other";
 type ApiKeyMode = "env" | "literal" | "shell" | "none";
-const THINKING_EFFORTS = ["minimal", "low", "medium", "high", "xhigh", "max"] as const;
-const THINKING_MODES = ["effort", "budget", "google-level", "anthropic-adaptive", "anthropic-budget-effort"] as const;
-type ThinkingLevel = (typeof THINKING_EFFORTS)[number];
-type ReasoningCeiling = "off" | ThinkingLevel;
-const REASONING_LEVELS: ReasoningCeiling[] = ["off", ...THINKING_EFFORTS];
 
 type ModelsConfig = {
 	providers?: Record<string, any>;
@@ -116,10 +113,40 @@ function loadModelsConfig(): ModelsConfig {
 	return parsed;
 }
 
-function saveModelsConfig(config: ModelsConfig) {
+function saveModelsConfig(config: ModelsConfig, ctx?: CommandContext) {
 	ensureConfigDir();
 	const content = IS_YAML_CONFIG ? stringifyYaml(config, { lineWidth: 0 }) : JSON.stringify(config, null, 2);
 	writeFileSync(MODELS_JSON_PATH, `${content.trimEnd()}\n`, { encoding: "utf8", mode: 0o600 });
+	if (ctx) syncCurrentModel(ctx, config);
+}
+
+type LiveModel = {
+	provider?: unknown;
+	id?: unknown;
+	reasoning?: unknown;
+	thinking?: unknown;
+	thinkingLevelMap?: unknown;
+	compat?: unknown;
+};
+
+// Pi keeps the model object chosen at session start. Refresh that object after a
+// config save so /thinking sees newly mapped levels without requiring a restart.
+function syncCurrentModel(ctx: CommandContext, config: ModelsConfig) {
+	const model = ctx.model as LiveModel | undefined;
+	if (!model || typeof model.provider !== "string" || typeof model.id !== "string") return;
+	const provider = config.providers?.[model.provider];
+	const models = Array.isArray(provider?.models) ? provider.models : [];
+	const entry = models.find((item: unknown) => modelIdOf(item) === model.id);
+	if (!entry) return;
+	const source = (typeof entry === "string" ? { id: entry } : entry) as Record<string, unknown>;
+	if (Object.hasOwn(source, "reasoning")) model.reasoning = source.reasoning;
+	else model.reasoning = false;
+	if (source.thinking && typeof source.thinking === "object") model.thinking = structuredClone(source.thinking);
+	else delete model.thinking;
+	if (source.thinkingLevelMap && typeof source.thinkingLevelMap === "object") model.thinkingLevelMap = structuredClone(source.thinkingLevelMap);
+	else delete model.thinkingLevelMap;
+	if (source.compat && typeof source.compat === "object") model.compat = structuredClone(source.compat);
+	else delete model.compat;
 }
 
 function hasExplicitScheme(input: string): boolean {
@@ -682,12 +709,6 @@ function selectApi(
 	});
 }
 
-function suggestedThinkingMode(api?: string): (typeof THINKING_MODES)[number] {
-	if (api?.startsWith("google")) return "google-level";
-	if (api?.startsWith("anthropic") || api === "bedrock-converse-stream") return "budget";
-	return "effort";
-}
-
 function thinkingEfforts(thinking: unknown): ThinkingLevel[] {
 	const efforts = Array.isArray(thinking) ? thinking : asRecord(thinking)?.efforts;
 	return Array.isArray(efforts) ? THINKING_EFFORTS.filter((level) => efforts.includes(level)) : [];
@@ -870,75 +891,6 @@ async function promptMaxTokens(ctx: CommandContext, current?: number): Promise<n
 	return parsed;
 }
 
-// Read the existing limit for the Pi and ceiling editors.
-function readReasoningCeiling(model: any): ReasoningCeiling {
-	if (
-		!model ||
-		model.reasoning === false ||
-		(model.reasoning !== true && !model.thinking) ||
-		model.thinking?.mode === "none" ||
-		model.thinking?.mode === "off" ||
-		model.thinking?.defaultLevel === "off"
-	) {
-		return "off";
-	}
-
-	// 1. Native OMP thinking.efforts metadata: highest recognized effort determines ceiling.
-	// Recognizes native max before xhigh when modern metadata has it.
-	const efforts = Array.isArray(model?.thinking?.efforts)
-		? model.thinking.efforts
-		: Array.isArray(model?.thinking)
-			? model.thinking
-			: undefined;
-	if (efforts && efforts.length > 0) {
-		for (let i = REASONING_LEVELS.length - 1; i >= 1; i--) {
-			const level = REASONING_LEVELS[i];
-			if (efforts.includes(level)) {
-				return level;
-			}
-		}
-	}
-
-	// 1b. Fall back to thinking.defaultLevel if efforts is absent.
-	if (
-		typeof model?.thinking?.defaultLevel === "string" &&
-		(REASONING_LEVELS as readonly string[]).includes(model.thinking.defaultLevel)
-	) {
-		return model.thinking.defaultLevel as ReasoningCeiling;
-	}
-
-	// 2. Fall back to legacy thinkingLevelMap.
-	// Existing {xhigh: "max"} must still read as ceiling xhigh (provider alias, not native max).
-	const map = model?.thinkingLevelMap;
-	let ceiling: ReasoningCeiling = "high";
-	if (map && typeof map === "object") {
-		if (map.max !== undefined && map.max !== null) {
-			ceiling = "max";
-		} else if (map.xhigh !== undefined && map.xhigh !== null) {
-			ceiling = "xhigh";
-		} else {
-			let found = false;
-			for (let i = REASONING_LEVELS.indexOf("high"); i >= 1; i--) {
-				const level = REASONING_LEVELS[i];
-				if (map[level] === null) continue;
-				ceiling = level;
-				found = true;
-				break;
-			}
-			if (!found) ceiling = "off";
-		}
-	}
-	return ceiling;
-}
-
-function readReasoningProviderString(model: any, level: "xhigh" | "max"): string | undefined {
-	const compatVal = model?.compat?.reasoningEffortMap?.[level];
-	if (typeof compatVal === "string" && compatVal.trim()) return compatVal.trim();
-	const mapVal = model?.thinkingLevelMap?.[level];
-	if (typeof mapVal === "string" && mapVal.trim()) return mapVal.trim();
-	return undefined;
-}
-
 async function promptManualModels(
 	ctx: CommandContext,
 	style: ProviderStyle,
@@ -970,131 +922,6 @@ async function promptManualModels(
 			continue;
 		}
 		modelIds.push(trimmed);
-	}
-}
-
-// Apply a reasoning ceiling to an entry in place, preserving other fields.
-// - Native OMP reasoning requires thinking: { mode, efforts: [...] }.
-//   thinking.efforts contains every canonical level up to the ceiling (native max is exposed here).
-// - thinkingLevelMap is preserved for pi / backwards compatibility.
-//   Legacy {xhigh: "max"} remains ceiling xhigh with wire override "max".
-// - compat.reasoningEffortMap is populated only for non-default wire values, preserving unrelated compat fields.
-// - off cleans up reasoning, thinking, thinkingLevelMap, and xhigh/max entries in compat.reasoningEffortMap.
-function applyReasoning(entry: any, ceiling: ReasoningCeiling, providerStringOverride?: string, api?: string) {
-	const override = providerStringOverride?.trim();
-	const compat = entry.compat && typeof entry.compat === "object" ? entry.compat : undefined;
-	const effortMap = compat?.reasoningEffortMap && typeof compat.reasoningEffortMap === "object"
-		? compat.reasoningEffortMap
-		: undefined;
-	const existingThinking = entry.thinking && typeof entry.thinking === "object" && !Array.isArray(entry.thinking)
-		? entry.thinking
-		: undefined;
-
-	if (ceiling === "off") {
-		delete entry.reasoning;
-		if (existingThinking) {
-			delete existingThinking.mode;
-			delete existingThinking.efforts;
-			delete existingThinking.requiresEffort;
-			delete existingThinking.defaultLevel;
-			if (Object.keys(existingThinking).length === 0) {
-				delete entry.thinking;
-			}
-		} else {
-			delete entry.thinking;
-		}
-		if (entry.thinkingLevelMap && typeof entry.thinkingLevelMap === "object") {
-			for (const level of REASONING_LEVELS) {
-				delete entry.thinkingLevelMap[level];
-			}
-			if (Object.keys(entry.thinkingLevelMap).length === 0) {
-				delete entry.thinkingLevelMap;
-			}
-		} else {
-			delete entry.thinkingLevelMap;
-		}
-		if (effortMap) {
-			delete effortMap.xhigh;
-			delete effortMap.max;
-			if (Object.keys(effortMap).length === 0) {
-				delete compat?.reasoningEffortMap;
-			}
-			if (compat && Object.keys(compat).length === 0) {
-				delete entry.compat;
-			}
-		}
-		return;
-	}
-
-	entry.reasoning = true;
-
-	// OMP-native metadata: mode depends on provider API (openai-completions => effort, anthropic-messages => anthropic-adaptive).
-	// Preserves unrelated thinking metadata (e.g. effortMap, effortBudgets, effortRouting).
-	const canonicalEfforts = REASONING_LEVELS.filter((l): l is Exclude<ReasoningCeiling, "off"> => l !== "off");
-	const ceilingIndex = canonicalEfforts.indexOf(ceiling as Exclude<ReasoningCeiling, "off">);
-	const resolvedApi = api ?? entry.api;
-	const mode = existingThinking?.mode ?? (resolvedApi === "anthropic-messages" ? "anthropic-adaptive" : suggestedThinkingMode(resolvedApi));
-	entry.thinking = {
-		...(existingThinking ?? {}),
-		mode,
-		efforts: canonicalEfforts.slice(0, ceilingIndex + 1),
-		defaultLevel: ceiling,
-	};
-	delete entry.thinking.requiresEffort;
-
-	// Legacy thinkingLevelMap for pi / backcompat
-	// Preserve unrelated custom keys in thinkingLevelMap if any exist
-	const existingMap = entry.thinkingLevelMap && typeof entry.thinkingLevelMap === "object"
-		? { ...entry.thinkingLevelMap }
-		: undefined;
-	if (existingMap) {
-		for (const level of REASONING_LEVELS) {
-			delete existingMap[level];
-		}
-	}
-
-	const map: Record<string, string | null> = { ...(existingMap ?? {}) };
-	if (ceiling === "max") {
-		map.xhigh = "xhigh";
-		map.max = override || "max";
-	} else if (ceiling === "xhigh") {
-		map.xhigh = override || "xhigh";
-	} else {
-		for (const level of ["minimal", "low", "medium", "high"] as const) {
-			if (REASONING_LEVELS.indexOf(level) > REASONING_LEVELS.indexOf(ceiling)) {
-				map[level] = null;
-			}
-		}
-	}
-	if (Object.keys(map).length > 0) entry.thinkingLevelMap = map;
-	else delete entry.thinkingLevelMap;
-	// Wire-value override in compat.reasoningEffortMap for non-default wire values
-	if (effortMap) {
-		delete effortMap.xhigh;
-		delete effortMap.max;
-	}
-
-	const nonDefaultOverride =
-		ceiling === "xhigh" && override && override !== "xhigh"
-			? { level: "xhigh", value: override }
-			: ceiling === "max" && override && override !== "max"
-				? { level: "max", value: override }
-				: null;
-
-	if (nonDefaultOverride) {
-		const activeCompat = compat ?? (entry.compat = {} as Record<string, unknown>);
-		const activeEffortMap =
-			(activeCompat.reasoningEffortMap && typeof activeCompat.reasoningEffortMap === "object"
-				? activeCompat.reasoningEffortMap
-				: (activeCompat.reasoningEffortMap = {})) as Record<string, string>;
-		activeEffortMap[nonDefaultOverride.level] = nonDefaultOverride.value;
-	} else if (effortMap) {
-		if (Object.keys(effortMap).length === 0) {
-			delete compat?.reasoningEffortMap;
-		}
-		if (compat && Object.keys(compat).length === 0) {
-			delete entry.compat;
-		}
 	}
 }
 
@@ -1354,7 +1181,7 @@ async function renameProvider(ctx: CommandContext, providerId: string): Promise<
 	config.providers = rebuilt;
 
 	try {
-		saveModelsConfig(config);
+		saveModelsConfig(config, ctx);
 	} catch (error) {
 		ctx.ui.notify(`Could not write ${MODELS_JSON_PATH}: ${error instanceof Error ? error.message : String(error)}`, "error");
 		return null;
@@ -1433,7 +1260,7 @@ async function mutateProvider(
 	if (!changed) return false;
 
 	try {
-		saveModelsConfig(config);
+		saveModelsConfig(config, ctx);
 	} catch (error) {
 		ctx.ui.notify(`Could not write ${MODELS_JSON_PATH}: ${error instanceof Error ? error.message : String(error)}`, "error");
 		return false;
@@ -1749,7 +1576,7 @@ async function deleteProviderFlow(ctx: CommandContext) {
 		delete config.providers[choice];
 
 		try {
-			saveModelsConfig(config);
+			saveModelsConfig(config, ctx);
 		} catch (error) {
 			ctx.ui.notify(`Could not write ${MODELS_JSON_PATH}: ${error instanceof Error ? error.message : String(error)}`, "error");
 			return;
@@ -1873,7 +1700,7 @@ async function persistProvider(ctx: CommandContext, providerId: string, provider
 
 	config.providers[providerId] = providerConfig;
 	try {
-		saveModelsConfig(config);
+		saveModelsConfig(config, ctx);
 	} catch (error) {
 		ctx.ui.notify(`Could not write ${MODELS_JSON_PATH}: ${error instanceof Error ? error.message : String(error)}`, "error");
 		return false;
@@ -2101,7 +1928,7 @@ export default function customEndpointWizard(pi: ExtensionAPI) {
 			}
 			if (!ctx.hasUI) return;
 			const starting = web ??= startWebConfig({
-				load: loadModelsConfig, save: saveModelsConfig,
+				load: loadModelsConfig, save: (config) => saveModelsConfig(config, ctx),
 				loadPreferences: loadWebPreferences, savePreferences: saveWebPreferences,
 				isOmp: IS_OMP, builtins: BUILTIN_PROVIDER_IDS,
 			});

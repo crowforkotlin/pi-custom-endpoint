@@ -33,14 +33,16 @@ A better way to add custom providers for Pi and Oh My Pi (OMP).
 Install the latest release from this fork (pinning the tag makes installs reproducible):
 
 ```bash
-pi install https://github.com/crowforkotlin/pi-custom-endpoint#v0.6.1
+pi install https://github.com/crowforkotlin/pi-custom-endpoint@v0.6.1
 ```
 
 To follow the `main` branch instead:
 
 ```bash
-pi install https://github.com/crowforkotlin/pi-custom-endpoint#main
+pi install https://github.com/crowforkotlin/pi-custom-endpoint@main
 ```
+
+Pi selects a git ref with `@`; a `#ref` fragment is passed to `git clone` as part of the URL and fails.
 
 ### Oh My Pi (OMP)
 
@@ -81,7 +83,7 @@ omp install https://github.com/crowforkotlin/pi-custom-endpoint#main
 **Pi:**
 ```bash
 # Reinstall the release tag:
-pi install https://github.com/crowforkotlin/pi-custom-endpoint#v0.6.1
+pi install https://github.com/crowforkotlin/pi-custom-endpoint@v0.6.1
 ```
 
 **Oh My Pi (OMP):**
@@ -102,7 +104,7 @@ After updating, restart the Pi/OMP session so the extension reloads.
 
 **Pi:**
 ```bash
-pi remove pi-custom-endpoint
+pi remove https://github.com/crowforkotlin/pi-custom-endpoint
 ```
 
 **Oh My Pi (OMP):**
@@ -181,7 +183,7 @@ node --test tests/config-backup.test.mjs
 Run `/endpoint-custom-web` in an interactive Pi or OMP session and open the printed link in a browser on the same machine. The editor listens only on `127.0.0.1`. Run `/endpoint-custom-web stop` to close it; ending the agent session also stops it.
 
 - **Settings**: choose a fixed port (1024–65535, or automatic) and whether the printed link must contain the access token. If the saved port is already in use, the editor falls back to a random port for that session. Port and token changes apply the next time the editor starts. Two more switches, **Save API keys** and **Save HTTP headers**, are off by default; enable them to let the editor write keys and view/edit HTTP headers. Their states are remembered and applied immediately to the running editor, and all settings are saved in `pi-custom-endpoint-web.json` inside the active agent directory.
-- **Providers**: search, add or delete providers and models; edit provider defaults, model overrides, HTTP headers, token limits, image input, and OMP thinking levels. Changing a model's ID in the edit form renames it, keeps its other settings, and rejects IDs already in use. With the saving switches off, the editor never returns saved API keys or HTTP headers, the key field is disabled, and existing keys stay unchanged; enable the switches in Settings to edit them. A blank key field keeps the current key unless you explicitly clear it.
+- **Providers**: search, add or delete providers and models; edit provider defaults, model overrides, HTTP headers, token limits, image input, Pi reasoning ceilings, and OMP thinking levels. Changing a model's ID in the edit form renames it, keeps its other settings, and rejects IDs already in use. With the saving switches off, the editor never returns saved API keys or HTTP headers, the key field is disabled, and existing keys stay unchanged; enable the switches in Settings to edit them. A blank key field keeps the current key unless you explicitly clear it.
 - **Model discovery**: use the chooser button at the right of a model ID field to open or close the endpoint's model list (the result is cached per form); clicking an empty model ID field also toggles it. Typing opens the list when it is closed and fuzzy-matches it against model IDs and display names on every keystroke (case-insensitive; characters may be non-contiguous, so `gpt4o` matches `gpt-4o-mini` and `q3c` matches `qwen3-coder`, and space-separated terms must all match). The list hides while nothing matches and reappears when a match does, and Escape or an outside click closes it. Already configured IDs are marked and cannot be selected, probe failures are shown inside the list so an ID can still be typed, and choosing an entry fills the ID plus the context window, output limit, image input, and reasoning support when the endpoint reports them. The probe requests `{baseUrl}/models` when the Base URL already ends in `/v1`, otherwise `{baseUrl}/v1/models` (Google Generative AI keeps its configured version path); it uses the provider's saved key. **Fetch models** on a provider still bulk-adds several models at once. Discovery supports OpenAI-compatible, Anthropic, and Google Generative AI endpoints; other protocols need manual entry. `$ENV` keys are resolved, but `!command` keys are never executed from the browser.
 - **Backups**: download JSON with or without password protection; choose or drop a JSON file to preview an import. Both editors use the same backup format and skip existing provider IDs.
 - **Display preferences**: use the language and appearance icons next to the connection badge. English and Simplified Chinese follow the browser's preferred languages by default. Light and dark colors follow the system by default.
@@ -205,6 +207,8 @@ In OMP, go to **Edit per model → Reasoning → Configure thinking** to choose:
 The wizard uses the saved configuration first, then the model's current OMP registry entry to preselect options. It does not probe whether a backend accepts a level. **Inherit OMP defaults** removes the model's `reasoning`, `thinking`, and legacy `thinkingLevelMap` fields. **Enable reasoning with OMP defaults** leaves the level list to OMP, and **Disable reasoning** sets `reasoning: false`.
 
 The existing ceiling and provider alias editor is still available in OMP and remains the Pi editor. An alias such as `xhigh → max` changes what is sent for `xhigh`; it does not add the `max` level to OMP. To make `max` selectable in OMP, add `max` to the allowed levels.
+
+In Pi, the same **Reasoning** field offers a ceiling from `off` through `max`: choosing `max` writes `thinkingLevelMap.xhigh` and `thinkingLevelMap.max`, which adds both levels to `/thinking`. Choosing a lower ceiling hides the levels above it. The browser editor exposes the same Pi ceiling choices; the provider-facing alias prompt remains terminal-only. The ceiling changes which levels `/thinking` offers, not the active session level; select `max` in `/thinking` or start with `--thinking max` to use it.
 
 ## Configuration
 

@@ -4,6 +4,8 @@ import { createServer } from "node:http";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { createConfigBackup, MAX_BACKUP_BYTES, mergeBackupProviders, parseConfigBackup, readBackupProviders } from "./config-backup.ts";
 import type { BackupProviders } from "./config-backup.ts";
+import { applyReasoning, readReasoningCeiling, THINKING_EFFORTS, THINKING_MODES } from "./reasoning.ts";
+import type { ReasoningCeiling } from "./reasoning.ts";
 
 type Fields = Record<string, unknown>;
 type Config = { providers?: Record<string, unknown> };
@@ -35,8 +37,8 @@ const HOST = "127.0.0.1";
 const MAX_BODY_BYTES = MAX_BACKUP_BYTES * 2 + 65536;
 const MAX_PROBED_MODELS = 500;
 const PROBE_TIMEOUT_MS = 12000;
-const EFFORTS = ["minimal", "low", "medium", "high", "xhigh", "max"];
-const MODES = ["effort", "budget", "google-level", "anthropic-adaptive", "anthropic-budget-effort"];
+const EFFORTS: readonly string[] = THINKING_EFFORTS;
+const MODES: readonly string[] = THINKING_MODES;
 const BASIC_APIS = ["openai-completions", "openai-responses", "anthropic-messages"];
 const OMP_APIS = [...BASIC_APIS, "openai-codex-responses", "azure-openai-responses", "bedrock-converse-stream",
 	"google-generative-ai", "google-vertex", "openrouter-decisions", "typesafe"];
@@ -123,6 +125,9 @@ function publicModel(value: unknown, showHeaders: boolean) {
 		baseUrl: publicUrl(model.baseUrl),
 		headers: showHeaders ? object(model.headers) : undefined,
 		reasoning: typeof model.reasoning === "boolean" ? model.reasoning : undefined,
+		reasoningCeiling: model.thinking === undefined && model.thinkingLevelMap === undefined
+			? undefined
+			: readReasoningCeiling(model),
 		contextWindow: typeof model.contextWindow === "number" ? model.contextWindow : undefined,
 		maxTokens: typeof model.maxTokens === "number" ? model.maxTokens : undefined,
 		image: Array.isArray(model.input) ? model.input.includes("image") : undefined,
@@ -228,6 +233,10 @@ function configureModel(model: Fields, body: Fields, apis: string[], isOmp: bool
 		model.input = body.image ? [...input, "image"] : input;
 	}
 	if (!Object.hasOwn(body, "reasoning")) return;
+	if (!isOmp && typeof body.reasoning === "string" && (EFFORTS as readonly string[]).includes(body.reasoning)) {
+		applyReasoning(model, body.reasoning as ReasoningCeiling);
+		return;
+	}
 	if (body.reasoning === "custom") {
 		const thinking = object(body.thinking);
 		if (!isOmp || !thinking || typeof thinking.mode !== "string" || !MODES.includes(thinking.mode)

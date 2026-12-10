@@ -36,6 +36,7 @@
   "files": [
     "index.ts",
     "config-backup.ts",
+    "reasoning.ts",
     "web-config.ts",
     "web/index.html",
     "web/styles.css",

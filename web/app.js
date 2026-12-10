@@ -519,9 +519,11 @@ function providerPage(provider) {
 
 function reasoningControls(model) {
   const native = state.isOmp && model?.thinking?.efforts?.length;
-  const initial = model?.reasoning === false ? "off" : native ? "custom" : model?.reasoning === true ? "on" : "inherit";
+  const ceiling = state.isOmp ? undefined : model?.reasoningCeiling;
+  const initial = model?.reasoning === false ? "off" : ceiling ?? (native ? "custom" : model?.reasoning === true ? "on" : "inherit");
   const choices = [["inherit", msg("Inherit defaults")], ["off", msg("Disabled")], ["on", msg("Enabled with defaults")]];
   if (state.isOmp) choices.push(["custom", msg("Configure thinking levels")]);
+  else for (const effort of state.efforts) choices.push([effort, effort]);
   const reasoning = choiceControl(initial, choices, { label: msg("Reasoning") });
   const mode = choiceControl(model?.thinking?.mode ?? "effort", state.modes.map((name) => [name, name]), { label: msg("Thinking mode") });
   const levels = model?.thinking?.efforts ?? [];

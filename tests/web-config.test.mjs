@@ -20,11 +20,11 @@ const fixtureProvider = {
 	models: [{ id: "group/example", headers: { "X-API-Key": "test-only-model-header" }, cost: { input: 1 } }],
 };
 
-async function editor(t, initialPreferences) {
+async function editor(t, initialPreferences, isOmp = true) {
 	let config = { providers: { gateway: structuredClone(fixtureProvider) } };
 	let preferences = initialPreferences;
 	const session = await startWebConfig({
-		isOmp: true, builtins: new Set(["openai"]),
+		isOmp, builtins: new Set(["openai"]),
 		load: () => structuredClone(config),
 		save: (next) => { config = next; },
 		loadPreferences: () => preferences,
@@ -276,6 +276,44 @@ test("save model settings without replacing unrelated settings and reject stale 
 	});
 	await expectStatus(await session.post("/api/update", { ...change, name: "Stale change" }), 409);
 	assert.equal(session.config.providers.gateway.models[0].name, undefined);
+});
+
+test("configure Pi reasoning ceilings from the web editor", async (t) => {
+	const session = await editor(t, undefined, false);
+	let state = await json(await session.get("/api/state"));
+	assert.equal(state.isOmp, false);
+	assert.equal(state.providers[0].models[0].reasoningCeiling, undefined);
+
+	await expectStatus(await session.post("/api/update", {
+		action: "save-model", provider: "gateway", model: "group/example", revision: state.revision, reasoning: "max",
+	}), 200);
+	let model = session.config.providers.gateway.models[0];
+	assert.equal(model.reasoning, true);
+	assert.deepEqual(model.thinkingLevelMap, { xhigh: "xhigh", max: "max" });
+	assert.deepEqual(model.thinking.efforts, ["minimal", "low", "medium", "high", "xhigh", "max"]);
+	assert.equal(model.thinking.defaultLevel, "max");
+	state = await json(await session.get("/api/state"));
+	assert.equal(state.providers[0].models[0].reasoningCeiling, "max");
+
+	await expectStatus(await session.post("/api/update", {
+		action: "save-model", provider: "gateway", model: "group/example", revision: state.revision, reasoning: "medium",
+	}), 200);
+	model = session.config.providers.gateway.models[0];
+	assert.deepEqual(model.thinkingLevelMap, { high: null });
+	assert.deepEqual(model.thinking.efforts, ["minimal", "low", "medium"]);
+	assert.equal(model.thinking.defaultLevel, "medium");
+	state = await json(await session.get("/api/state"));
+	assert.equal(state.providers[0].models[0].reasoningCeiling, "medium");
+
+	await expectStatus(await session.post("/api/update", {
+		action: "save-model", provider: "gateway", model: "group/example", revision: state.revision, reasoning: "inherit",
+	}), 200);
+	model = session.config.providers.gateway.models[0];
+	assert.equal(model.reasoning, undefined);
+	assert.equal(model.thinking, undefined);
+	assert.equal(model.thinkingLevelMap, undefined);
+	state = await json(await session.get("/api/state"));
+	assert.equal(state.providers[0].models[0].reasoningCeiling, undefined);
 });
 
 test("export without credentials and require a current, decrypted preview to import", async (t) => {
